@@ -74,8 +74,8 @@ class Settings(BaseSettings):
     )
     researcher_nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
 
-    researcher_groq_model: str = "qwen/qwen3.8-27b"
-    researcher_gemini_model: str = "gemini-1.5-flash"
+    researcher_groq_model: str = "llama-3.1-8b-instant"
+    researcher_gemini_model: str = "gemini-3.8-flash"
     researcher_nvidia_model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 
     # ------------------------------------------------------------------ #
@@ -93,7 +93,7 @@ class Settings(BaseSettings):
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
 
     groq_model: str = "qwen/qwen3.8-27b"
-    gemini_model: str = "gemini-1.5-flash"
+    gemini_model: str = "gemini-3.8-flash"
     nvidia_model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
     openrouter_model: str = "meta-llama/llama-3.3-70b-instruct"
 
@@ -116,8 +116,6 @@ class Settings(BaseSettings):
     r2_bucket_name: str = ""
     r2_public_url: str = ""
 
-    # Pixabay (legacy visuals)
-    pixabay_api_key: str = ""
 
     # Samba / other
     samba_api_key: str = ""

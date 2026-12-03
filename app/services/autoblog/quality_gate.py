@@ -58,6 +58,19 @@ def _count_faqs(faq_json: list[dict[str, str]]) -> int:
     return len(faq_json or [])
 
 
+def _is_generic_title(title: str) -> bool:
+    """Penalise lazy 'Guide'-only titles and generic meta title openers."""
+    value = (title or "").strip().lower()
+    return (
+        value.endswith(" guide")
+        or value.startswith("complete guide to")
+        or value.startswith("the complete guide")
+        or value.startswith("ultimate guide")
+        or value.startswith("the ultimate guide")
+        or value.startswith("a complete guide to")
+    )
+
+
 def _has_duplicate_consecutive_words(html: str) -> bool:
     text = re.sub(r"<[^>]+>", " ", html or "")
     text = re.sub(r"\s+", " ", text).lower()
@@ -144,6 +157,22 @@ def run_quality_gate(
     if not title_ok:
         failures.append(f"H10: title is {title_len} chars, need 30-70")
 
+    # H11: Generic 'Guide'-only meta titles are penalised.
+    generic_title = _is_generic_title(article.seo_title) or _is_generic_title(article.title)
+    if generic_title:
+        failures.append(f"H11: generic Guide-only title: {article.seo_title or article.title}")
+
+    # H12/H13: Natural meta title and description lengths.
+    seo_title_len = len(article.seo_title or "")
+    seo_title_ok = 50 <= seo_title_len <= 60
+    if not seo_title_ok:
+        failures.append(f"H12: seo_title is {seo_title_len} chars, need 50-60")
+
+    seo_desc_len = len(article.seo_description or "")
+    seo_desc_ok = 135 <= seo_desc_len <= 155
+    if not seo_desc_ok:
+        failures.append(f"H13: seo_description is {seo_desc_len} chars, need 135-155")
+
     # Scoring: weighted categories.
     weights = {
         "structure": 25,   # H01, H02, H03, H04
@@ -156,7 +185,7 @@ def run_quality_gate(
 
     checks = {
         "structure": [wc_ok, qa_ok, svg_ok, table_ok],
-        "seo": [link_ok, title_ok],
+        "seo": [link_ok, title_ok, not generic_title, seo_title_ok, seo_desc_ok],
         "quality": [
             not _has_duplicate_consecutive_words(article.content_html),
             not _has_duplicate_anchor_text(article.content_html),
@@ -185,6 +214,9 @@ def run_quality_gate(
         "faq_count": faq_count,
         "sources_count": sources_count,
         "title_length": title_len,
+        "seo_title_length": seo_title_len,
+        "seo_description_length": seo_desc_len,
+        "generic_title": generic_title,
     }
 
     result = GateResult(
@@ -230,12 +262,17 @@ Tool: {tool_slug}
 Research facts available: {len(research_bundle.facts if hasattr(research_bundle, 'facts') else [])}
 
 Return STRICT JSON with the same schema (title, slug, seo_title, seo_description, quick_answer, content_html, faq_json, sources_json).
-Fix only what is broken. Preserve everything else."""
+Fix only what is broken. Preserve everything else.
+Keep content_html at 1050-1400 words across 5-6 h2 sections, one table, one contextual tool link.
+seo_title must be 50-60 chars and seo_description 135-155 chars in natural English.
+Never use a generic "Guide"-only title."""
 
     system_prompt = """You are an expert editor fixing quality gate failures.
 Return STRICT JSON only. Fix the exact failures listed. Preserve all passing content.
-quick_answer must be 45-60 words. Word count 900-1500. No duplicate words or anchor text.
-Include at least 1 table and internal links to /en/tools/[slug]. FAQ: 4-5 unique Q&As."""
+quick_answer must be 45-60 words. Word count 1050-1400 across 5-6 h2 sections.
+No duplicate words or anchor text. Include 1 table and 1 internal link to /en/tools/[slug].
+FAQ: exactly 5 unique Q&As. seo_title 50-60 chars, seo_description 135-155 chars, natural English.
+Never use a generic Guide-only title."""
 
     try:
         response_text, provider, model = _write_with_failover(system_prompt, repair_prompt)

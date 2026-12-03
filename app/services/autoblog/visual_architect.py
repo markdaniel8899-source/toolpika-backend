@@ -1,13 +1,16 @@
 """Node 4 — Separate Visual & SVG Architect Node.
 
 Takes the completed article from Node 3 and generates:
-  - 2 custom inline SVG technical diagrams (viewBox="0 0 800 320")
+  - 2 custom inline SVG technical diagrams driven by the article's own
+    numbers and concepts (viewBox="0 0 800 320"), never stock photography
   - 1 branded OG cover image (1200x630 PNG via Pillow)
 Uploads the cover to Cloudflare R2 (S3/boto3) and returns the public URL.
+No Pixabay or external image tags are used anywhere in this node.
 """
 
 from __future__ import annotations
 
+import html
 import io
 import re
 from dataclasses import dataclass
@@ -60,12 +63,41 @@ def _svg_wrapper(title: str, desc: str, inner: str) -> str:
     )
 
 
-def _compression_chart_svg(tool_title: str) -> str:
+def _article_signals(content_html: str) -> tuple[list[str], list[str]]:
+    """Pull exact numbers and concepts from the written article for the SVGs."""
+    text = re.sub(r"<[^>]+>", " ", content_html or "")
+    text = re.sub(r"\s+", " ", text).strip()
+    metrics: list[str] = []
+    for match in re.findall(
+        r"\b\d+(?:\.\d+)?\s?(?:%|KB|MB|GB|sec|mins?|chars|words)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        if match.lower() not in [m.lower() for m in metrics]:
+            metrics.append(match)
+        if len(metrics) >= 2:
+            break
+    headings = [
+        re.sub(r"<[^>]+>", "", h).strip()
+        for h in re.findall(r"<h2[^>]*>(.*?)</h2>", content_html or "", re.DOTALL | re.IGNORECASE)
+    ]
+    headings = [h for h in headings if h][:3]
+    return metrics or ["100%", "40%"], headings or ["Input", "Processing", "Output"]
+
+
+def _svg_text(value: str) -> str:
+    """Escape article-derived text before embedding it in SVG markup."""
+    return html.escape(value or "")
+
+
+def _compression_chart_svg(tool_title: str, metrics: list[str] | None = None) -> str:
     """SVG bar chart comparing file size before/after compression."""
+    reduced = metrics[0] if metrics and len(metrics) > 0 else "~40%"
+    final = metrics[1] if metrics and len(metrics) > 1 else "~2%"
     inner = (
         '<rect x="0" y="0" width="800" height="320" fill="none"/>'
         '<text x="40" y="40" fill="#0F172A" font-family="Arial, sans-serif" font-size="20" font-weight="700">'
-        f"{tool_title}: Size Before vs After</text>"
+        f"{_svg_text(tool_title)}: Measured Before vs After</text>"
         '<text x="40" y="62" fill="#64748B" font-family="Arial, sans-serif" font-size="14">'
         "Client-side compression reduces transfer weight without quality loss.</text>"
         # Y axis labels
@@ -77,10 +109,10 @@ def _compression_chart_svg(tool_title: str) -> str:
         '<text x="190" y="140" fill="#0F172A" font-family="Arial, sans-serif" font-size="12" text-anchor="middle" font-weight="700">100%</text>'
         '<text x="190" y="315" fill="#0F172A" font-family="Arial, sans-serif" font-size="12" text-anchor="middle">Original</text>'
         '<rect x="340" y="230" width="140" height="60" fill="#22D3EE" rx="6"/>'
-        '<text x="410" y="220" fill="#0F172A" font-family="Arial, sans-serif" font-size="12" text-anchor="middle" font-weight="700">~40%</text>'
+        f'<text x="410" y="220" fill="#0F172A" font-family="Arial, sans-serif" font-size="12" text-anchor="middle" font-weight="700">{_svg_text(reduced)}</text>'
         '<text x="410" y="315" fill="#0F172A" font-family="Arial, sans-serif" font-size="12" text-anchor="middle">Compressed</text>'
         '<rect x="560" y="285" width="140" height="15" fill="#94A3B8" rx="6"/>'
-        '<text x="630" y="275" fill="#0F172A" font-family="Arial, sans-serif" font-size="12" text-anchor="middle" font-weight="700">~2%</text>'
+        f'<text x="630" y="275" fill="#0F172A" font-family="Arial, sans-serif" font-size="12" text-anchor="middle" font-weight="700">{_svg_text(final)}</text>'
         '<text x="630" y="315" fill="#0F172A" font-family="Arial, sans-serif" font-size="12" text-anchor="middle">WebP</text>'
         # Baseline
         '<line x1="60" y1="300" x2="740" y2="300" stroke="#CBD5E1" stroke-width="2"/>'
@@ -92,27 +124,33 @@ def _compression_chart_svg(tool_title: str) -> str:
     )
 
 
-def _workflow_diagram_svg(tool_title: str) -> str:
-    """SVG flowchart showing the tool's client-side workflow."""
+def _workflow_diagram_svg(tool_title: str, steps: list[str] | None = None) -> str:
+    """SVG flowchart using the article's own section concepts as steps."""
+    steps = steps or ["Input", "Processing", "Output"]
+
+    def step(index: int) -> str:
+        value = steps[index] if index < len(steps) else ["Input", "Processing", "Output"][index]
+        return _svg_text(value[:24] + ("..." if len(value) > 24 else ""))
+
     inner = (
         '<rect x="0" y="0" width="800" height="320" fill="none"/>'
         '<text x="40" y="40" fill="#0F172A" font-family="Arial, sans-serif" font-size="20" font-weight="700">'
-        f"{tool_title} Client-Side Workflow</text>"
+        f"{_svg_text(tool_title)} Client-Side Workflow</text>"
         # Step 1 box
         '<rect x="60" y="90" width="200" height="70" rx="8" fill="#4F46E5"/>'
-        '<text x="160" y="115" fill="#FFFFFF" font-family="Arial, sans-serif" font-size="14" text-anchor="middle" font-weight="700">1. Input</text>'
+        f'<text x="160" y="115" fill="#FFFFFF" font-family="Arial, sans-serif" font-size="14" text-anchor="middle" font-weight="700">1. {step(0)}</text>'
         '<text x="160" y="138" fill="#CBD5E1" font-family="Arial, sans-serif" font-size="12" text-anchor="middle">Paste text or upload file</text>'
         # Arrow 1
         '<line x1="260" y1="125" x2="320" y2="125" stroke="#4F46E5" stroke-width="3" marker-end="url(#arrow)"/>'
         # Step 2 box
         '<rect x="330" y="90" width="200" height="70" rx="8" fill="#22D3EE"/>'
-        '<text x="430" y="115" fill="#0F172A" font-family="Arial, sans-serif" font-size="14" text-anchor="middle" font-weight="700">2. Process</text>'
+        f'<text x="430" y="115" fill="#0F172A" font-family="Arial, sans-serif" font-size="14" text-anchor="middle" font-weight="700">2. {step(1)}</text>'
         '<text x="430" y="138" fill="#0F172A" font-family="Arial, sans-serif" font-size="12" text-anchor="middle">Browser-side computation</text>'
         # Arrow 2
         '<line x1="530" y1="125" x2="590" y2="125" stroke="#22D3EE" stroke-width="3" marker-end="url(#arrow)"/>'
         # Step 3 box
         '<rect x="600" y="90" width="140" height="70" rx="8" fill="#475569"/>'
-        '<text x="670" y="115" fill="#FFFFFF" font-family="Arial, sans-serif" font-size="14" text-anchor="middle" font-weight="700">3. Output</text>'
+        f'<text x="670" y="115" fill="#FFFFFF" font-family="Arial, sans-serif" font-size="14" text-anchor="middle" font-weight="700">3. {step(2)}</text>'
         '<text x="670" y="138" fill="#CBD5E1" font-family="Arial, sans-serif" font-size="12" text-anchor="middle">Copy or download</text>'
         # Definitions for arrow markers
         '<defs><marker id="arrow" markerWidth="10" markerHeight="7" refX="0" refY="3.5" orient="auto">'
@@ -153,6 +191,25 @@ def _inject_svg_after_headings(content_html: str, svg_diagrams: list[str]) -> st
     return content_html
 
 
+def _wrap_title_two_lines(article_title: str) -> tuple[Any, list[str]]:
+    """Fit the natural article title cleanly onto at most two cover lines."""
+    max_width = 1200 - 144
+    font = _font(52, bold=True)
+    lines = _wrap_text(article_title, font, max_width)
+    for size in (46, 40, 34, 28):
+        if len(lines) <= 2:
+            break
+        font = _font(size, bold=True)
+        lines = _wrap_text(article_title, font, max_width)
+    if len(lines) == 1 and " " in article_title:
+        words = article_title.split()
+        middle = len(words) // 2
+        candidate = [" ".join(words[:middle]), " ".join(words[middle:])]
+        if all(font.getlength(line) <= max_width for line in candidate):
+            lines = candidate
+    return font, lines[:2]
+
+
 def _generate_branded_cover(tool_title: str, category: str, article_title: str) -> bytes:
     """Generate a branded 1200x630 OG cover PNG via Pillow."""
     width, height = 1200, 630
@@ -182,24 +239,28 @@ def _generate_branded_cover(tool_title: str, category: str, article_title: str) 
     )
     draw.text((badge_x + 20, 72), category_label, fill=WHITE, font=_font(18, bold=True))
 
-    # Article title (centered)
-    title_font = _font(52, bold=True)
-    max_width = width - 144
-    lines = _wrap_text(article_title, title_font, max_width)
+    # Article title wrapped cleanly onto at most two centred lines.
+    title_font, lines = _wrap_title_two_lines(article_title)
     line_height = int(52 * 1.25)
     block_height = line_height * len(lines)
     start_y = (height - block_height) // 2 - 20
     for i, line in enumerate(lines):
-        draw.text((72, start_y + i * line_height), line, fill=WHITE, font=title_font)
+        line_width = title_font.getlength(line)
+        draw.text(((width - line_width) / 2, start_y + i * line_height), line, fill=WHITE, font=title_font)
 
     # Subtitle
     sub_font = _font(22, bold=False)
     sub_text = f"{tool_title} · Free Browser Tool"
     draw.text((72, start_y + block_height + 40), sub_text, fill=SLATE, font=sub_font)
 
-    # Bottom right URL
-    draw.text((width - 72, height - 46), "toolpika.site", fill=SLATE, font=_font(18, bold=True))
-    draw.line([width - 300, height - 36, width - 72, height - 36], fill=indigo_rgb, width=3)
+    # Bottom right URL: measure the text so toolpika.cc never clips off the edge.
+    url_text = "toolpika.cc"
+    url_font = _font(18, bold=True)
+    url_bbox = draw.textbbox((0, 0), url_text, font=url_font)
+    url_width = url_bbox[2] - url_bbox[0]
+    url_x = max(24, width - 72 - url_width)
+    draw.text((url_x, height - 46), url_text, fill=SLATE, font=url_font)
+    draw.line([url_x - 16, height - 36, width - 72, height - 36], fill=indigo_rgb, width=3)
 
     buffer = io.BytesIO()
     image.save(buffer, format="PNG", optimize=True)
@@ -282,9 +343,10 @@ def run_visual_architect(
     tool_slug: str,
 ) -> VisualProduction:
     """Entry point for Node 4. Returns VisualProduction."""
-    # Generate 2 SVG diagrams.
-    svg_compression = _compression_chart_svg(tool_title)
-    svg_workflow = _workflow_diagram_svg(tool_title)
+    # Derive both diagrams from the article's exact numbers and concepts.
+    metrics, concepts = _article_signals(content_html)
+    svg_compression = _compression_chart_svg(tool_title, metrics)
+    svg_workflow = _workflow_diagram_svg(tool_title, concepts)
     svg_diagrams = [svg_compression, svg_workflow]
 
     # Inject SVGs after the 1st and 3rd h2 sections.

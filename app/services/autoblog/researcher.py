@@ -26,19 +26,24 @@ log = structlog.get_logger(__name__)
 
 GOOGLE_SUGGEST_URL = "https://suggestqueries.google.com/complete/search"
 
+# Node 2 stays on a tiny Groq model so it cannot collide with the Writer's
+# 27B model on the shared Groq TPM quota. Gemini uses the current 3.8 flash.
+RESEARCHER_GROQ_MODEL = "llama-3.1-8b-instant"
+RESEARCHER_GEMINI_MODEL = "gemini-3.8-flash"
+
 # Researcher-only provider failover chain (isolated from Writer).
 RESEARCHER_PROVIDER_CHAIN: list[dict[str, str]] = [
     {
         "name": "groq",
         "base_url": settings.researcher_groq_base_url,
         "api_key": settings.researcher_groq_api_key,
-        "model": settings.researcher_groq_model,
+        "model": RESEARCHER_GROQ_MODEL,
     },
     {
         "name": "gemini",
         "base_url": settings.researcher_gemini_base_url,
         "api_key": settings.researcher_gemini_api_key,
-        "model": settings.researcher_gemini_model,
+        "model": RESEARCHER_GEMINI_MODEL,
     },
     {
         "name": "nvidia",
@@ -273,7 +278,9 @@ async def _call_researcher_provider(
     )
     response.raise_for_status()
     data = response.json()
-    content = data["choices"][0]["message"]["content"]
+    message = data["choices"][0]["message"]
+    # Nvidia NIM may return reasoning_content instead of content (or None).
+    content = message.get("content") or message.get("reasoning_content") or ""
     # Strip Nemotron thinking tags if present.
     content = re.sub(r"<thinking>.*?</thinking>", "", content, flags=re.DOTALL).strip()
     return content

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -19,11 +20,18 @@ from app.config import settings
 
 log = structlog.get_logger(__name__)
 
-# Provider order: Groq → Gemini → Nvidia NIM → OpenRouter
+# One primary writer with strict sequential fallback. Models are pinned so a
+# stale env value cannot reintroduce a retired model or the researcher's tiny
+# Groq model (which would collide on the shared TPM quota).
+WRITER_GEMINI_MODEL = "gemini-3.8-flash"
+WRITER_GROQ_MODEL = "qwen/qwen3.8-27b"
+GROQ_429_RETRY_SECONDS = 15
+
+# Provider order: Gemini (primary) → Groq → Nvidia NIM → OpenRouter.
 # All keys/endpoints are Writer-stage only (isolated from Researcher).
 PROVIDER_CHAIN: list[dict[str, str]] = [
-    {"name": "groq", "base_url": settings.groq_base_url, "api_key": settings.groq_api_key, "model": settings.groq_model},
-    {"name": "gemini", "base_url": settings.gemini_base_url, "api_key": settings.gemini_api_key, "model": settings.gemini_model},
+    {"name": "gemini", "base_url": settings.gemini_base_url, "api_key": settings.gemini_api_key, "model": WRITER_GEMINI_MODEL},
+    {"name": "groq", "base_url": settings.groq_base_url, "api_key": settings.groq_blog_api_key or settings.groq_api_key, "model": WRITER_GROQ_MODEL},
     {"name": "nvidia", "base_url": settings.nvidia_base_url, "api_key": settings.nvidia_api_key, "model": settings.nvidia_model},
     {"name": "openrouter", "base_url": settings.openrouter_base_url, "api_key": settings.openrouter_api_key, "model": settings.openrouter_model},
 ]
@@ -55,15 +63,21 @@ def _extract_json_from_response(text: str) -> dict[str, Any]:
     """Extract a JSON object from an LLM response, tolerating markdown fences."""
     cleaned = re.sub(r"^```(?:json)?\s*", "", text.strip())
     cleaned = re.sub(r"\s*```$", "", cleaned).strip()
-    start, end = cleaned.find("{"), cleaned.rfind("}")
-    if start < 0 or end <= start:
-        raise WriterError("Model did not return a JSON object.")
-    try:
-        # LLM responses sometimes embed raw newlines/tabs inside JSON strings.
-        # strict=False accepts those control characters instead of failing.
-        return json.loads(cleaned[start : end + 1], strict=False)
-    except Exception as exc:
-        raise WriterError(f"Could not parse model output: {exc}") from exc
+    decoder = json.JSONDecoder(strict=False)
+    # Scan for the first complete JSON object. Nvidia/other models sometimes
+    # append prose after the object, which breaks a naive first-to-last-brace
+    # slice. raw_decode stops exactly where the object ends.
+    for index, char in enumerate(cleaned):
+        if char != "{":
+            continue
+        try:
+            obj, _ = decoder.raw_decode(cleaned[index:])
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    log.warning("json_extract_failed", snippet=cleaned[:400])
+    raise WriterError("Model did not return a JSON object.")
 
 
 def _strip_thinking_tags(text: str) -> str:
@@ -136,13 +150,14 @@ def _call_provider(
             {"role": "user", "content": user_prompt},
         ],
         "temperature": temperature,
-        "max_tokens": 8000,
+        # Nvidia NIM emits long reasoning before the JSON answer; give it room.
+        "max_tokens": 16000 if provider["name"] == "nvidia" else 8000,
     }
 
     # Gemini uses a different base URL pattern.
     if provider["name"] == "gemini":
         url = f"{provider['base_url']}models/{provider['model']}:generateContent"
-        # Gemini 1.5 uses a different request format; we still try OpenAI-compatible.
+        # Gemini 3.8 is used through the OpenAI-compatible endpoint.
         url = f"{provider['base_url'].rstrip('/')}/chat/completions"
 
     response = httpx.post(
@@ -153,7 +168,9 @@ def _call_provider(
     )
     response.raise_for_status()
     data = response.json()
-    content = data["choices"][0]["message"]["content"]
+    message = data["choices"][0]["message"]
+    # Nvidia NIM can return reasoning_content instead of content (or None).
+    content = message.get("content") or message.get("reasoning_content") or ""
     return _strip_thinking_tags(content)
 
 
@@ -161,48 +178,73 @@ def _write_with_failover(system_prompt: str, user_prompt: str) -> tuple[str, str
     """Try providers in order until one succeeds. Returns (text, provider, model)."""
     last_error = ""
     for provider in PROVIDER_CHAIN:
-        try:
-            text = _call_provider(provider, system_prompt, user_prompt)
-            log.info("llm_success", provider=provider["name"], model=provider["model"])
-            return text, provider["name"], provider["model"]
-        except Exception as exc:
-            last_error = str(exc)
-            log.warning("llm_provider_failed", provider=provider["name"], error=last_error)
-            continue
+        attempt = 0
+        while True:
+            try:
+                text = _call_provider(provider, system_prompt, user_prompt)
+                log.info("llm_success", provider=provider["name"], model=provider["model"])
+                return text, provider["name"], provider["model"]
+            except Exception as exc:
+                last_error = str(exc)
+                is_groq_429 = (
+                    provider["name"] == "groq"
+                    and isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response.status_code == 429
+                )
+                if is_groq_429 and attempt == 0:
+                    attempt += 1
+                    log.warning(
+                        "llm_groq_429_retry",
+                        wait_seconds=GROQ_429_RETRY_SECONDS,
+                        error=last_error,
+                    )
+                    time.sleep(GROQ_429_RETRY_SECONDS)
+                    continue
+                log.warning("llm_provider_failed", provider=provider["name"], error=last_error)
+                break
     raise WriterError(f"All LLM providers failed. Last error: {last_error}")
 
 
 SYSTEM_PROMPT = """You are Toolpika's senior SEO/AEO/GEO/SXO writer.
-Write a publishable, tool-grounded article for Toolpika (toolpika.site),
-a privacy-first browser tools site. Return STRICT JSON only:
+Write natural, direct English prose about one privacy-first browser tool.
+Return STRICT JSON only:
 
 {
-  "title": "60 char max SEO title",
+  "title": "natural article title, never a generic Guide label",
   "slug": "lowercase-ascii-slug",
-  "seo_title": "50-60 char meta title",
-  "seo_description": "150-160 char meta description with CTA",
+  "seo_title": "50-60 char natural meta title",
+  "seo_description": "135-155 char natural meta description",
   "quick_answer": "Standalone 45-60 word answer-first summary (zero preamble)",
-  "content_html": "Clean semantic HTML with h2, h3, p, ul, li, table, code, blockquote",
-  "faq_json": [{"question": "...", "answer": "..."} x 4-5],
+  "content_html": "Semantic HTML, 1050-1400 words, 5-6 rich h2 sections, 1 table, 1 contextual link",
+  "faq_json": [{"question": "...", "answer": "..."} exactly 5 unique items],
   "sources_json": [{"title": "...", "url": "..."} x 3-5]
 }
 
+SINGLE-PASS DEPTH (produce ALL of this on the first pass, no second writing pass):
+1. content_html: 1050-1400 words across exactly 5-6 rich <h2> sections with concrete worked examples.
+2. quick_answer: exactly 45-60 words, answer-first, standalone, zero preamble.
+3. Exactly 1 semantic HTML <table> with real data and scoped headers.
+4. Exactly 1 contextual link to the live tool (URL supplied in the user prompt).
+5. faq_json: exactly 5 unique edge-case Q&As. Never copy body paragraphs into FAQs.
+6. Every FAQ answer must add new value not in the body.
+
+META TITLE AND DESCRIPTION (natural, human, problem-focused):
+- seo_title: 50-60 characters, conversational English, states the outcome.
+- seo_description: 135-155 characters, direct and conversational, describes the real benefit.
+- Example title style: "Create Cryptographically Strong Passwords Locally Without Cloud Storage".
+- FORBIDDEN: "[Tool Name] Guide", "Complete Guide to ...", "Ultimate Guide ...", "The Ultimate Guide ...", "A Complete Guide to ...", or any title that is only the tool name plus the word Guide.
+- Never start a meta title or description with "Complete Guide" or "Ultimate Guide".
+
 STRICT ANTI-SLOP RULES (NON-NEGOTIABLE):
-1. quick_answer: Exactly 45-60 words. Answer-first, zero preamble, standalone.
-2. NEVER repeat the quick answer in the first <h2> or opening paragraph.
-3. NO keyword stuffing at the end of sections.
-4. NO duplicate anchor text (never "Tool Name Tool Name").
-5. Include at least 1 rich semantic HTML <table> with real data.
-6. Include at least 1 concrete worked example with steps.
-7. faq_json: 4-5 unique edge-case Q&As. Never copy body paragraphs into FAQs.
-8. Every FAQ answer must add new value not in the body.
-9. Use /en/tools/[slug] style internal links to the live tool.
-10. No em dashes. No "delve", "landscape", "realm", "tapestry", "unlock", "elevate", "seamless".
-11. No "as an AI", "I tried", "in my experience", or fake personal claims.
-12. No clickbait, no invented statistics, no fake experts.
-13. Word count: 900-1500 words in content_html.
-14. Every numeric claim must have a corresponding source in sources_json.
-15. Content must be specific to the tool - not generic filler.
+1. NEVER repeat the quick answer in the first <h2> or opening paragraph.
+2. NO keyword stuffing at the end of sections.
+3. NO duplicate anchor text (never "Tool Name Tool Name").
+4. Include at least 1 concrete worked example with steps.
+5. Every numeric claim must have a corresponding source in sources_json.
+6. No em dashes. No "delve", "landscape", "realm", "tapestry", "unlock", "elevate", "seamless".
+7. No "as an AI", "I tried", "in my experience", or fake personal claims.
+8. No clickbait, no invented statistics, no fake experts.
+9. Content must be specific to the tool - not generic filler.
 
 HTML TAGS ALLOWED: h2, h3, p, ul, ol, li, strong, em, a, blockquote, table, thead, tbody, tr, th, td, caption, code, pre.
 No h1, no img, no figure, no svg in the writer (visuals added by Node 4).
@@ -233,6 +275,9 @@ Target keywords:
 - Secondary: {secondary_keywords}
 - Long-tail: {long_tail_keywords}
 - LSI: {lsi_keywords}
+
+Include exactly one contextual link, written as:
+<a href="/en/tools/{tool_slug}">use {tool_title} directly</a>
 
 Return the JSON object now."""
 
