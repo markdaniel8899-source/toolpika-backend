@@ -59,7 +59,9 @@ def _extract_json_from_response(text: str) -> dict[str, Any]:
     if start < 0 or end <= start:
         raise WriterError("Model did not return a JSON object.")
     try:
-        return json.loads(cleaned[start : end + 1])
+        # LLM responses sometimes embed raw newlines/tabs inside JSON strings.
+        # strict=False accepts those control characters instead of failing.
+        return json.loads(cleaned[start : end + 1], strict=False)
     except Exception as exc:
         raise WriterError(f"Could not parse model output: {exc}") from exc
 

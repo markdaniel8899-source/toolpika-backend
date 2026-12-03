@@ -1,0 +1,1319 @@
+[
+  {
+    "id": "word-counter",
+    "slug": "word-counter",
+    "title": "Word Counter",
+    "category": "text",
+    "description": "Count words, characters, sentences, paragraphs and lines in pasted text, with live reading and speaking time estimates and a one-click stats summary.",
+    "icon": "FileText",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "case-converter",
+    "slug": "case-converter",
+    "title": "Case Converter",
+    "category": "text",
+    "description": "Convert text between uppercase, lowercase, Title Case, sentence case, camelCase, kebab-case and snake_case, with every style applied instantly.",
+    "icon": "Type",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "image-compressor",
+    "slug": "image-compressor",
+    "title": "Image Compressor",
+    "category": "image",
+    "description": "Shrink JPEG and PNG photos by adjusting encode quality, compare the original and compressed sizes, then download the smaller image.",
+    "icon": "Image",
+    "inputs": [
+      "file"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "json-formatter",
+    "slug": "json-formatter",
+    "title": "JSON Formatter",
+    "category": "code",
+    "description": "Validate, pretty-print and minify JSON with clear parser errors, two-space or compact output and a copyable result.",
+    "icon": "Code",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "unit-converter",
+    "slug": "unit-converter",
+    "title": "Unit Converter",
+    "category": "converter",
+    "description": "Convert lengths, weights and temperatures across metric and imperial units, with instant results and no preset limits.",
+    "icon": "LayoutGrid",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "password-generator",
+    "slug": "password-generator",
+    "title": "Password Generator",
+    "category": "security",
+    "description": "Generate random passwords with browser cryptography, choosing length, character sets and exclusions before copying a fresh secret.",
+    "icon": "Shield",
+    "inputs": [],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "url-encoder",
+    "slug": "url-encoder",
+    "title": "URL Encoder / Decoder",
+    "category": "converter",
+    "description": "Escape text for URLs or decode percent-encoded values, including full query strings, then copy the exact result.",
+    "icon": "Link",
+    "inputs": [
+      "text",
+      "url"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "base64-encoder",
+    "slug": "base64-encoder",
+    "title": "Base64 Encoder / Decoder",
+    "category": "converter",
+    "description": "Encode UTF-8 text into standard Base64 or decode a Base64 string back to readable text, then copy the exact result.",
+    "icon": "Copy",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "json-to-csv",
+    "slug": "json-to-csv",
+    "title": "JSON to CSV Converter",
+    "category": "converter",
+    "description": "Convert JSON arrays into spreadsheet-ready CSV with RFC 4180 quoting, chosen delimiters and flattened nested fields.",
+    "icon": "FileText",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "markdown-to-html",
+    "slug": "markdown-to-html",
+    "title": "Markdown to HTML Converter",
+    "category": "converter",
+    "description": "Turn Markdown headings, lists, links and code blocks into HTML, with raw markup escaped so pasted scripts cannot run.",
+    "icon": "Code",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "color-converter",
+    "slug": "color-converter",
+    "title": "Color Converter",
+    "category": "converter",
+    "description": "Translate colors between HEX, RGB and HSL with a live swatch, then copy any value straight into CSS or design tokens.",
+    "icon": "Wand2",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "number-base-converter",
+    "slug": "number-base-converter",
+    "title": "Number Base Converter",
+    "category": "converter",
+    "description": "Convert whole numbers between binary, octal, decimal and hexadecimal, accepting common prefixes and preserving precision with BigInt.",
+    "icon": "LayoutGrid",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "timestamp-converter",
+    "slug": "timestamp-converter",
+    "title": "Timestamp Converter",
+    "category": "converter",
+    "description": "Translate Unix seconds or milliseconds into UTC and local dates, or convert a date back into epoch time with ISO output.",
+    "icon": "Activity",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "data-storage-converter",
+    "slug": "data-storage-converter",
+    "title": "Data Storage Converter",
+    "category": "converter",
+    "description": "Convert storage sizes between decimal SI and binary IEC units, comparing KB, MB and GB with KiB, MiB and GiB side by side.",
+    "icon": "LayoutGrid",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "slug-generator",
+    "slug": "slug-generator",
+    "title": "Text to Slug Generator",
+    "category": "converter",
+    "description": "Turn headings into URL-safe slugs by lowercasing, stripping accents and punctuation, and choosing a separator.",
+    "icon": "Link",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "yaml-to-json",
+    "slug": "yaml-to-json",
+    "title": "YAML to JSON Converter",
+    "category": "converter",
+    "description": "Convert YAML maps and lists into formatted JSON, with indentation checks and configurable spacing for the output.",
+    "icon": "FileText",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "lorem-ipsum-generator",
+    "slug": "lorem-ipsum-generator",
+    "title": "Lorem Ipsum Generator",
+    "category": "text",
+    "description": "Generate repeatable placeholder paragraphs, sentences or words from a seed, with counts you set and plain-text export.",
+    "icon": "Braces",
+    "inputs": [],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "text-diff-checker",
+    "slug": "text-diff-checker",
+    "title": "Text Diff Checker",
+    "category": "text",
+    "description": "Compare two drafts line by line or word by word, highlighting added, removed and unchanged rows with a similarity score.",
+    "icon": "Diff",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "uuid-generator",
+    "slug": "uuid-generator",
+    "title": "UUID Generator",
+    "category": "code",
+    "description": "Generate RFC 4122 version 4 and version 7 UUIDs or nil values in batches up to 1000, then copy or export the list.",
+    "icon": "Hash",
+    "inputs": [],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "jwt-decoder",
+    "slug": "jwt-decoder",
+    "title": "JWT Decoder",
+    "category": "security",
+    "description": "Decode a JWT header, payload and claims into readable JSON, convert time claims and flag expired tokens without verifying signatures.",
+    "icon": "KeyRound",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "regex-tester",
+    "slug": "regex-tester",
+    "title": "Regex Tester",
+    "category": "code",
+    "description": "Test JavaScript regular expressions against live text, toggle g, i, m, s and u flags, inspect captured groups and match offsets.",
+    "icon": "Regex",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "percentage-calculator",
+    "slug": "percentage-calculator",
+    "title": "Percentage Calculator",
+    "category": "calculator",
+    "description": "Solve five common percentage questions, from finding a share of a number to percent change, with the formula shown beneath each answer.",
+    "icon": "Percent",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "aspect-ratio-calculator",
+    "slug": "aspect-ratio-calculator",
+    "title": "Aspect Ratio Calculator",
+    "category": "calculator",
+    "description": "Reduce pixel dimensions to a simplified ratio, scale one edge while preserving proportions and copy the CSS aspect-ratio value.",
+    "icon": "Ruler",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "utm-builder",
+    "slug": "utm-builder",
+    "title": "UTM Builder",
+    "category": "converter",
+    "description": "Build campaign URLs by adding five UTM tags to a base address, preserving existing query parameters and encoding values automatically.",
+    "icon": "Link2",
+    "inputs": [
+      "url"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "hash-generator",
+    "slug": "hash-generator",
+    "title": "Hash Generator",
+    "category": "security",
+    "description": "Compute SHA-1, SHA-256 or SHA-512 digests for pasted text or a local file, then copy or download the result as hex.",
+    "icon": "Fingerprint",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "image-resizer",
+    "slug": "image-resizer",
+    "title": "Image Resizer",
+    "category": "image",
+    "description": "Resize JPEG, PNG and WebP images to exact pixel dimensions, with optional aspect-ratio lock and a preview before download.",
+    "icon": "Maximize2",
+    "inputs": [
+      "file"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "remove-duplicate-lines",
+    "slug": "remove-duplicate-lines",
+    "title": "Remove Duplicate Lines",
+    "category": "text",
+    "description": "Remove repeated lines from a list, choosing which copy to keep and whether case or whitespace differences matter.",
+    "icon": "Diff",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "sort-text-lines",
+    "slug": "sort-text-lines",
+    "title": "Sort Text Lines",
+    "category": "text",
+    "description": "Sort lines alphabetically or numerically in ascending or descending order, with natural sort for values such as item2 and item10.",
+    "icon": "ArrowDownUp",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "find-and-replace-text",
+    "slug": "find-and-replace-text",
+    "title": "Find and Replace Text",
+    "category": "text",
+    "description": "Replace literal text or regex matches across a draft, with case and whole-word controls, a live match count and a highlighted preview.",
+    "icon": "Regex",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "character-frequency-counter",
+    "slug": "character-frequency-counter",
+    "title": "Character Frequency Counter",
+    "category": "text",
+    "description": "Rank every character by count and share, with controls for case, spaces and punctuation, then export the sorted table.",
+    "icon": "Hash",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "readability-score-checker",
+    "slug": "readability-score-checker",
+    "title": "Readability Score Checker",
+    "category": "text",
+    "description": "Estimate Flesch reading ease and grade level from a passage, backed by live word, sentence and syllable counts.",
+    "icon": "Gauge",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "html-formatter",
+    "slug": "html-formatter",
+    "title": "HTML Formatter",
+    "category": "code",
+    "description": "Pretty-print HTML with two or four space indentation, escape markup when needed and copy or download the cleaned document.",
+    "icon": "Code",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "css-formatter",
+    "slug": "css-formatter",
+    "title": "CSS Formatter",
+    "category": "code",
+    "description": "Beautify CSS by indenting rules and placing one property per line, then copy or download the formatted stylesheet.",
+    "icon": "Braces",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "css-minifier",
+    "slug": "css-minifier",
+    "title": "CSS Minifier",
+    "category": "code",
+    "description": "Minify CSS by stripping comments, collapsing whitespace and shortening colors, with a before and after size comparison.",
+    "icon": "Braces",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "js-minifier",
+    "slug": "js-minifier",
+    "title": "JS Minifier",
+    "category": "code",
+    "description": "Minify JavaScript by removing comments and safe whitespace without executing the input, then export a compact .min.js file.",
+    "icon": "Code",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "sql-formatter",
+    "slug": "sql-formatter",
+    "title": "SQL Formatter",
+    "category": "code",
+    "description": "Reformat SQL statements with clause line breaks, two or four space indentation and optional uppercase keywords, then export the query.",
+    "icon": "Database",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "cron-expression-generator",
+    "slug": "cron-expression-generator",
+    "title": "Cron Expression Generator",
+    "category": "code",
+    "description": "Build a five-field cron schedule from presets, read the expression in plain English, validate every field and preview upcoming runs.",
+    "icon": "Clock",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "hmac-generator",
+    "slug": "hmac-generator",
+    "title": "HMAC Generator",
+    "category": "security",
+    "description": "Sign a message with a secret key using HMAC SHA-1, SHA-256 or SHA-512, then copy the resulting hex or base64 tag.",
+    "icon": "Fingerprint",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "random-string-generator",
+    "slug": "random-string-generator",
+    "title": "Random String Generator",
+    "category": "security",
+    "description": "Generate random strings from chosen letters, digits and symbols using Web Crypto, with length, batch count and look-alike exclusions.",
+    "icon": "Shuffle",
+    "inputs": [],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "meta-tag-generator",
+    "slug": "meta-tag-generator",
+    "title": "Meta Tag Generator",
+    "category": "code",
+    "description": "Assemble escaped meta tags for title, description, canonical URL, robots and theme color in one ready-to-copy head block.",
+    "icon": "Code",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "keyword-density-checker",
+    "slug": "keyword-density-checker",
+    "title": "Keyword Density Checker",
+    "category": "text",
+    "description": "Rank words by count and share, with minimum length and stopword filters, plus live text length for on-page copy reviews.",
+    "icon": "Hash",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "open-graph-generator",
+    "slug": "open-graph-generator",
+    "title": "Open Graph Generator",
+    "category": "code",
+    "description": "Build Open Graph and Twitter Card tags for titles, descriptions, images and card styles, with escaped values ready to paste.",
+    "icon": "Globe",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "compound-interest-calculator",
+    "slug": "compound-interest-calculator",
+    "title": "Compound Interest Calculator",
+    "category": "calculator",
+    "description": "Project compound growth from principal, rate and compounding frequency, with interest earned and a year-by-year table you can export.",
+    "icon": "Calculator",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "loan-emi-calculator",
+    "slug": "loan-emi-calculator",
+    "title": "Loan EMI Calculator",
+    "category": "calculator",
+    "description": "Work out a monthly EMI, total interest and total payable from principal, rate and tenure, with an amortisation preview.",
+    "icon": "Calculator",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "bmi-calculator",
+    "slug": "bmi-calculator",
+    "title": "BMI Calculator",
+    "category": "calculator",
+    "description": "Calculate body mass index from weight and height, then read the category and a healthy weight range in metric or imperial units.",
+    "icon": "Gauge",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "pomodoro-timer",
+    "slug": "pomodoro-timer",
+    "title": "Pomodoro Timer",
+    "category": "calculator",
+    "description": "Run focus and break rounds with custom work, short-break and long-break lengths, a live countdown and a round counter.",
+    "icon": "Clock",
+    "inputs": [],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "coffee-calories-calculator",
+    "slug": "coffee-calories-calculator",
+    "title": "Coffee Calories Calculator",
+    "category": "text",
+    "description": "Build a coffee drink from its base, cup size, milk and extras, then read calories and macros as you change each choice.",
+    "icon": "Coffee",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "meal-calories-calculator",
+    "slug": "meal-calories-calculator",
+    "title": "Meal Calories & Macros Calculator",
+    "category": "text",
+    "description": "Add everyday foods or a custom item with serving sizes, then watch total calories, protein, carbs and fat update instantly.",
+    "icon": "Utensils",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "water-intake-calculator",
+    "slug": "water-intake-calculator",
+    "title": "Daily Water Intake Calculator",
+    "category": "text",
+    "description": "Turn body weight and activity level into a daily fluid target in milliliters, with glass and bottle counts you can copy.",
+    "icon": "Droplets",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "sleep-cycle-calculator",
+    "slug": "sleep-cycle-calculator",
+    "title": "Sleep Cycle & Wake-Up Time Calculator",
+    "category": "text",
+    "description": "Find wake times from a bedtime or bedtimes from a wake time using 90-minute cycles and a configurable fall-asleep buffer.",
+    "icon": "Moon",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "tdee-calculator",
+    "slug": "tdee-calculator",
+    "title": "TDEE Calculator",
+    "category": "calculator",
+    "description": "Estimate basal metabolic rate and daily calorie burn with the Mifflin-St Jeor formula, then read maintenance, cut and gain targets.",
+    "icon": "Calculator",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "protein-target-calculator",
+    "slug": "protein-target-calculator",
+    "title": "Protein Target Calculator",
+    "category": "calculator",
+    "description": "Turn body weight, goal and activity level into a daily protein range in grams, with the grams-per-kilogram math shown.",
+    "icon": "Dumbbell",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "tip-bill-split-calculator",
+    "slug": "tip-bill-split-calculator",
+    "title": "Tip & Bill Split Calculator",
+    "category": "calculator",
+    "description": "Split a bill by adding tip and tax, then round shares per person so the final total always matches the receipt.",
+    "icon": "Receipt",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "discount-calculator",
+    "slug": "discount-calculator",
+    "title": "Discount & Final Price Calculator",
+    "category": "calculator",
+    "description": "Work out savings and the final checkout price from a percent or fixed discount, with an optional coupon and sales tax.",
+    "icon": "BadgePercent",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "profit-margin-calculator",
+    "slug": "profit-margin-calculator",
+    "title": "Profit Margin & Markup Calculator",
+    "category": "calculator",
+    "description": "Calculate net profit, gross margin and markup from cost and selling price, then find the price needed to hit a target margin.",
+    "icon": "TrendingUp",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "reading-time-calculator",
+    "slug": "reading-time-calculator",
+    "title": "Reading Time & Speaking Time Calculator",
+    "category": "text",
+    "description": "Estimate reading and speaking time from a passage or word count, with adjustable words per minute and copyable counts.",
+    "icon": "Timer",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "calorie-deficit-calculator",
+    "slug": "calorie-deficit-calculator",
+    "title": "Calorie Deficit Timeline Calculator",
+    "category": "calculator",
+    "description": "Turn a current weight, target and daily calorie gap into an estimated timeline, with weekly rate and a pacing note.",
+    "icon": "Flame",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "drink-calories-calculator",
+    "slug": "drink-calories-calculator",
+    "title": "Drink & Beverage Calories Calculator",
+    "category": "calculator",
+    "description": "Estimate calories in soft drinks, juices, energy drinks, smoothies and alcoholic drinks from serving size and count.",
+    "icon": "Wine",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "walking-calories-calculator",
+    "slug": "walking-calories-calculator",
+    "title": "Walking & Running Calories Calculator",
+    "category": "calculator",
+    "description": "Estimate energy burned from body weight, pace and distance or time, with a clear note on how rough the figure is.",
+    "icon": "Footprints",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "recipe-scaler-calculator",
+    "slug": "recipe-scaler-calculator",
+    "title": "Recipe Serving Scaler Calculator",
+    "category": "converter",
+    "description": "Resize ingredient quantities by servings or quick multipliers, keeping fractions and decimals readable in the output.",
+    "icon": "ChefHat",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "freelance-rate-calculator",
+    "slug": "freelance-rate-calculator",
+    "title": "Freelance Hourly Rate Calculator",
+    "category": "calculator",
+    "description": "Turn a target take-home income into hourly, daily and project rates using billable hours, expenses and a tax buffer.",
+    "icon": "Briefcase",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "break-even-calculator",
+    "slug": "break-even-calculator",
+    "title": "Break-Even Point Calculator",
+    "category": "calculator",
+    "description": "Find the units and revenue needed to cover fixed costs from unit price and variable cost, with a warning when margins fail.",
+    "icon": "Scale",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "rent-vs-buy-calculator",
+    "slug": "rent-vs-buy-calculator",
+    "title": "Rent vs. Buy Quick Calculator",
+    "category": "calculator",
+    "description": "Compare years of rent with the net cost of buying and selling a home, using stated assumptions and a yearly breakdown.",
+    "icon": "House",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "video-size-calculator",
+    "slug": "video-size-calculator",
+    "title": "Video & File Size Estimator",
+    "category": "converter",
+    "description": "Estimate a video file's size from bitrate or data rate and run time, then see how many files fit on common storage devices.",
+    "icon": "Film",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "date-countdown-calculator",
+    "slug": "date-countdown-calculator",
+    "title": "Date Difference & Countdown Calculator",
+    "category": "converter",
+    "description": "Count days, weeks or calendar months between two dates, then show a full countdown with inclusive or exclusive counting.",
+    "icon": "CalendarDays",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "age-calculator",
+    "slug": "age-calculator",
+    "title": "Age Calculator",
+    "category": "calculator",
+    "description": "Calculate exact age from a birth date and an as-of date, with day totals, weekdays, calendar months and a birthday countdown.",
+    "icon": "Cake",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "sales-tax-calculator",
+    "slug": "sales-tax-calculator",
+    "title": "Sales Tax & VAT Calculator",
+    "category": "calculator",
+    "description": "Add tax to a net amount or extract embedded tax from a gross total, with quantity and per-unit figures in your currency.",
+    "icon": "Receipt",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "savings-goal-calculator",
+    "slug": "savings-goal-calculator",
+    "title": "Savings Goal Calculator",
+    "category": "calculator",
+    "description": "Find when regular deposits reach a savings target, with months to goal, total contributed, growth and a copyable plan.",
+    "icon": "PiggyBank",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "fuel-cost-calculator",
+    "slug": "fuel-cost-calculator",
+    "title": "Fuel Cost & Mileage Calculator",
+    "category": "calculator",
+    "description": "Estimate trip fuel use and cost from distance, efficiency and local price, with metric or MPG units and per-person splits.",
+    "icon": "Fuel",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "cooking-converter",
+    "slug": "cooking-converter",
+    "title": "Cooking Measurement Converter",
+    "category": "converter",
+    "description": "Convert cups, spoons and kitchen weights using ingredient-aware density, then copy the result with the density used.",
+    "icon": "ChefHat",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "stopwatch-timer",
+    "slug": "stopwatch-timer",
+    "title": "Stopwatch & Lap Timer",
+    "category": "calculator",
+    "description": "Time a run with laps, splits and keyboard shortcuts, with live elapsed time and fastest and slowest lap highlights.",
+    "icon": "Timer",
+    "inputs": [],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "electricity-bill-calculator",
+    "slug": "electricity-bill-calculator",
+    "title": "Electricity Bill Estimator",
+    "category": "calculator",
+    "description": "Turn appliance wattage, daily hours and a price per kWh into daily, monthly and yearly energy use and cost estimates.",
+    "icon": "Zap",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "due-date-calculator",
+    "slug": "due-date-calculator",
+    "title": "Due Date Calculator",
+    "category": "calculator",
+    "description": "Estimate a pregnancy due date from an LMP, conception or IVF transfer date, with gestational age, trimester and milestones.",
+    "icon": "CalendarDays",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "text-repeater",
+    "slug": "text-repeater",
+    "title": "Text Repeater",
+    "category": "text",
+    "description": "Repeat text or emoji up to 500 times with a chosen separator, optional line numbers and a copyable or downloadable result.",
+    "icon": "Repeat2",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "reverse-text",
+    "slug": "reverse-text",
+    "title": "Reverse Text Tool",
+    "category": "text",
+    "description": "Reverse characters, word order, line order or the letters inside each word, with whitespace trimming and case preserved.",
+    "icon": "ArrowDownUp",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live"
+  },
+  {
+    "id": "image-format-converter",
+    "slug": "image-format-converter",
+    "title": "Image Format Converter",
+    "category": "image",
+    "description": "Convert local images between WebP, JPEG, PNG and AVIF with quality presets, transparency handling and a side-by-side preview.",
+    "icon": "Image",
+    "inputs": [
+      "file"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "image-cropper",
+    "slug": "image-cropper",
+    "title": "Image Cropper",
+    "category": "image",
+    "description": "Crop JPEG, PNG and WebP images to a rectangle, circle or preset shape, with drag handles and exact pixel controls.",
+    "icon": "Crop",
+    "inputs": [
+      "file"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "image-to-base64",
+    "slug": "image-to-base64",
+    "title": "Image to Base64",
+    "category": "image",
+    "description": "Turn a local image into a base64 Data URL, or paste a Data URL back to preview it, with ready CSS and HTML snippets.",
+    "icon": "Code",
+    "inputs": [
+      "file",
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "exif-metadata-remover",
+    "slug": "exif-metadata-remover",
+    "title": "EXIF Metadata Remover",
+    "category": "image",
+    "description": "Strip embedded EXIF metadata by re-encoding a local image, with signature checks and a clean PNG, JPEG or WebP download.",
+    "icon": "ShieldCheck",
+    "inputs": [
+      "file"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "image-color-picker",
+    "slug": "image-color-picker",
+    "title": "Image Color Picker",
+    "category": "image",
+    "description": "Extract a palette from a local image, picking exact pixels for HEX, RGB and HSL values or a CSS custom property block.",
+    "icon": "Palette",
+    "inputs": [
+      "file"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "json-to-typescript",
+    "slug": "json-to-typescript",
+    "title": "JSON to TypeScript",
+    "category": "code",
+    "description": "Generate TypeScript interfaces or type aliases from a JSON sample, with optional keys, nullable unions and array handling.",
+    "icon": "Braces",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "svg-optimizer",
+    "slug": "svg-optimizer",
+    "title": "SVG Optimizer",
+    "category": "code",
+    "description": "Clean SVG markup by removing comments, editor metadata and redundant whitespace, with JSX attribute conversion and size savings.",
+    "icon": "Code",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "css-shadow-generator",
+    "slug": "css-shadow-generator",
+    "title": "CSS Shadow Generator",
+    "category": "code",
+    "description": "Build layered CSS box shadows with a live preview, tuning offsets, blur, spread, inset and opacity for up to eight layers.",
+    "icon": "Layers",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "css-gradient-generator",
+    "slug": "css-gradient-generator",
+    "title": "CSS Gradient Generator",
+    "category": "code",
+    "description": "Design linear and radial CSS gradients with draggable color stops, an angle or origin control and copyable background CSS.",
+    "icon": "Palette",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "robots-txt-generator",
+    "slug": "robots-txt-generator",
+    "title": "Robots Txt Generator",
+    "category": "code",
+    "description": "Write a robots.txt file from user-agent groups, allow and disallow paths, crawl delay and a sitemap URL, with per-field validation.",
+    "icon": "FileText",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "chmod-calculator",
+    "slug": "chmod-calculator",
+    "title": "Chmod Calculator",
+    "category": "security",
+    "description": "Toggle read, write and execute rights for owner, group and public, then copy the octal mode, symbolic string or chmod command.",
+    "icon": "KeyRound",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "url-parser",
+    "slug": "url-parser",
+    "title": "URL Parser",
+    "category": "code",
+    "description": "Split a URL into scheme, host, path, fragment and query rows, edit individual parameters and copy the rebuilt link.",
+    "icon": "Link",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "password-strength-checker",
+    "slug": "password-strength-checker",
+    "title": "Password Strength Checker",
+    "category": "security",
+    "description": "Score a password on length, variety and patterns, with an entropy estimate, specific improvement tips and a clear strength band.",
+    "icon": "Shield",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "bcrypt-generator",
+    "slug": "bcrypt-generator",
+    "title": "PBKDF2 Hash Generator",
+    "category": "security",
+    "description": "Derive and verify PBKDF2 SHA-256 hashes with a random salt and adjustable iterations, using browser cryptography for each result.",
+    "icon": "KeyRound",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "aes-text-encryptor",
+    "slug": "aes-text-encryptor",
+    "title": "AES Text Encryptor",
+    "category": "security",
+    "description": "Encrypt or decrypt text with AES-GCM using a passphrase, a random salt and a fresh IV, then copy the base64 payload.",
+    "icon": "Lock",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "xml-to-json",
+    "slug": "xml-to-json",
+    "title": "XML to JSON",
+    "category": "converter",
+    "description": "Convert XML into formatted JSON with attributes as prefixed keys, repeated elements grouped into arrays and adjustable indentation.",
+    "icon": "Braces",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "html-entity-encoder",
+    "slug": "html-entity-encoder",
+    "title": "HTML Entity Encoder",
+    "category": "converter",
+    "description": "Encode or decode ampersands, angle brackets, quotes and apostrophes as named or numeric HTML entities, with live output.",
+    "icon": "Code",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "roman-numeral-converter",
+    "slug": "roman-numeral-converter",
+    "title": "Roman Numeral Converter",
+    "category": "converter",
+    "description": "Convert Arabic numbers to Roman numerals and back across 1 to 3999, with validation hints for subtractive forms.",
+    "icon": "Type",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "ppi-calculator",
+    "slug": "ppi-calculator",
+    "title": "PPI Calculator",
+    "category": "calculator",
+    "description": "Calculate pixels per inch from width, height and diagonal size, then read megapixels, the reduced ratio and a scaled preview.",
+    "icon": "Ruler",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "unicode-inspector",
+    "slug": "unicode-inspector",
+    "title": "Unicode Inspector",
+    "category": "text",
+    "description": "Detect zero-width spaces, non-breaking spaces, direction marks and control characters, then copy a cleaned version of the text.",
+    "icon": "ScanText",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "fancy-text-generator",
+    "slug": "fancy-text-generator",
+    "title": "Fancy Text Generator",
+    "category": "text",
+    "description": "Transform letters into bold, italic, script, monospace or struck-through Unicode styles, with a live preview and one-click copy.",
+    "icon": "Sparkles",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "line-prefix-suffix",
+    "slug": "line-prefix-suffix",
+    "title": "Line Prefix Suffix",
+    "category": "text",
+    "description": "Add prefixes, suffixes, line numbers or wrapping characters to every line, with blank-line control and instant export.",
+    "icon": "ListOrdered",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "gpa-calculator",
+    "slug": "gpa-calculator",
+    "title": "GPA Calculator",
+    "category": "calculator",
+    "description": "Turn course credits and letter grades into semester and cumulative GPAs, with honors weighting and quality points shown.",
+    "icon": "GraduationCap",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "roi-calculator",
+    "slug": "roi-calculator",
+    "title": "ROI Calculator",
+    "category": "calculator",
+    "description": "Measure return against the original investment and annualise it across a holding period, showing ROI, multiple and CAGR.",
+    "icon": "TrendingUp",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  },
+  {
+    "id": "timezone-converter",
+    "slug": "timezone-converter",
+    "title": "Timezone Converter",
+    "category": "calculator",
+    "description": "Show one date and time across several IANA time zones, with day or night cues, 12 or 24 hour clocks and copyable times.",
+    "icon": "Clock",
+    "inputs": [
+      "text"
+    ],
+    "clientSide": true,
+    "status": "live",
+    "isNew": true
+  }
+]

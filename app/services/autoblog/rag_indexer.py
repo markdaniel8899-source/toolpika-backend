@@ -7,6 +7,7 @@ an article. Selects one uncovered live tool per run.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,15 +20,15 @@ from app.services import supabase_client
 
 log = structlog.get_logger(__name__)
 
-# Path to the frontend tool registry (relative to backend/).
+# Resolved from backend/app/services/autoblog/rag_indexer.py:
+# parents[3] = backend/, parents[4] = repo root (frontend/ sibling locally).
+BACKEND_ROOT = Path(__file__).resolve().parents[3]
+PROJECT_ROOT = BACKEND_ROOT.parent
 REGISTRY_PATH = (
-    Path(__file__).resolve().parents[5]
-    / "frontend"
-    / "src"
-    / "lib"
-    / "tools"
-    / "registry.ts",
+    PROJECT_ROOT / "frontend" / "src" / "lib" / "tools" / "registry.ts"
 )
+# Bundled snapshot for production, where frontend/ is not deployed alongside backend/.
+SNAPSHOT_PATH = BACKEND_ROOT / "data" / "tools_registry.json"
 
 LIVE_CATEGORIES = {
     "text",
@@ -123,6 +124,24 @@ def _parse_tools_from_registry(text: str) -> list[dict[str, Any]]:
     return tools
 
 
+def _normalize_tool(raw: dict[str, Any]) -> dict[str, Any]:
+    """Map both registry.ts camelCase and Supabase snake_case rows to one shape."""
+    return {
+        "id": raw.get("id") or raw.get("slug", ""),
+        "slug": raw.get("slug", ""),
+        "title": raw.get("title", ""),
+        "category": raw.get("category", ""),
+        "description": raw.get("description", "") or "",
+        "icon": raw.get("icon") or "FileText",
+        "inputs": list(raw.get("inputs") or []),
+        "client_side": bool(
+            raw.get("client_side", raw.get("clientSide", True))
+        ),
+        "status": raw.get("status", "live"),
+        "is_new": bool(raw.get("is_new", raw.get("isNew", False))),
+    }
+
+
 def _build_related_tools(
     tools: list[dict[str, Any]], current_slug: str, category: str
 ) -> list[str]:
@@ -173,16 +192,58 @@ def _extract_key_formulas_and_limits(tool: dict[str, Any]) -> tuple[list[str], l
     return formulas, limits
 
 
-def load_tool_profiles() -> list[ToolProfile]:
-    """Load all live tool profiles from the registry TypeScript file."""
-    if not REGISTRY_PATH.exists():
-        raise RagIndexerError(f"Registry file not found: {REGISTRY_PATH}")
+def _load_raw_tools() -> tuple[list[dict[str, Any]], str]:
+    """Resolve live tools with a resilient 3-tier fallback.
 
-    text = REGISTRY_PATH.read_text(encoding="utf-8")
-    raw_tools = _parse_tools_from_registry(text)
+    1. Local frontend registry.ts (development monorepo).
+    2. Bundled backend/data/tools_registry.json snapshot (production server).
+    3. Supabase `tools` table (last resort).
+    """
+    errors: list[str] = []
+
+    # 1) Local sibling frontend checkout.
+    if REGISTRY_PATH.is_file():
+        try:
+            raw = _parse_tools_from_registry(
+                REGISTRY_PATH.read_text(encoding="utf-8")
+            )
+            if raw:
+                return raw, "local_registry"
+            errors.append("registry.ts parsed but contained no tools")
+        except Exception as exc:
+            errors.append(f"registry.ts: {exc}")
+
+    # 2) Bundled snapshot shipped with the backend.
+    if SNAPSHOT_PATH.is_file():
+        try:
+            data = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
+            raw = [_normalize_tool(item) for item in data if isinstance(item, dict)]
+            if raw:
+                return raw, "bundled_snapshot"
+            errors.append("snapshot contained no tools")
+        except Exception as exc:
+            errors.append(f"snapshot: {exc}")
+
+    # 3) Supabase tools table.
+    try:
+        rows = supabase_client.select_where("tools", status="live")
+        raw = [_normalize_tool(row) for row in rows or []]
+        if raw:
+            return raw, "supabase"
+        errors.append("Supabase tools table returned no live tools")
+    except Exception as exc:
+        errors.append(f"supabase: {exc}")
+
+    raise RagIndexerError("Tool registry unavailable: " + "; ".join(errors))
+
+
+def load_tool_profiles() -> list[ToolProfile]:
+    """Load all live tool profiles from the best available registry source."""
+    raw_tools, source = _load_raw_tools()
+    raw_tools = [_normalize_tool(tool) for tool in raw_tools]
 
     if not raw_tools:
-        raise RagIndexerError("No tools found in registry.ts")
+        raise RagIndexerError("No live tools found in any registry source")
 
     profiles: list[ToolProfile] = []
     for tool in raw_tools:
@@ -211,7 +272,7 @@ def load_tool_profiles() -> list[ToolProfile]:
             )
         )
 
-    log.info("registry_loaded", tools=len(profiles))
+    log.info("registry_loaded", source=source, tools=len(profiles))
     return profiles
 
 

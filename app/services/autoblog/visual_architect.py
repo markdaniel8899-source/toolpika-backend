@@ -156,8 +156,7 @@ def _inject_svg_after_headings(content_html: str, svg_diagrams: list[str]) -> st
 def _generate_branded_cover(tool_title: str, category: str, article_title: str) -> bytes:
     """Generate a branded 1200x630 OG cover PNG via Pillow."""
     width, height = 1200, 630
-    image = Image.new("RGB", (width, height), NAVY.replace("#", ""))
-    # Convert hex to RGB tuple
+    # Pillow needs RGB tuples here; passing "#"-stripped hex as a color name fails.
     navy_rgb = tuple(int(NAVY[i : i + 2], 16) for i in (1, 3, 5))
     indigo_rgb = tuple(int(INDIGO[i : i + 2], 16) for i in (1, 3, 5))
     slate_rgb = tuple(int(SLATE[i : i + 2], 16) for i in (1, 3, 5))
