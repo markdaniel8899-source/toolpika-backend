@@ -87,6 +87,7 @@ async def run_pipeline(dry_run: bool = False) -> PipelineResult:
         category=tool_profile.category,
         article_title=article.title,
         tool_slug=tool_profile.slug,
+        inputs=tool_profile.inputs,
     )
     article.content_html = visuals.content_html_with_svg
     article.cover_image_url = visuals.cover_image_url

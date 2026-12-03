@@ -215,7 +215,7 @@ Return STRICT JSON only:
   "seo_title": "50-60 char natural meta title",
   "seo_description": "135-155 char natural meta description",
   "quick_answer": "Standalone 45-60 word answer-first summary (zero preamble)",
-  "content_html": "Semantic HTML, 1050-1400 words, 5-6 rich h2 sections, 1 table, 1 contextual link",
+  "content_html": "Semantic HTML, 1050-1400 words, 5-6 h2 sections, 1 table, highlighted worked example, 2-3 internal links, 2-3 external authority links",
   "faq_json": [{"question": "...", "answer": "..."} exactly 5 unique items],
   "sources_json": [{"title": "...", "url": "..."} x 3-5]
 }
@@ -224,9 +224,13 @@ SINGLE-PASS DEPTH (produce ALL of this on the first pass, no second writing pass
 1. content_html: 1050-1400 words across exactly 5-6 rich <h2> sections with concrete worked examples.
 2. quick_answer: exactly 45-60 words, answer-first, standalone, zero preamble.
 3. Exactly 1 semantic HTML <table> with real data and scoped headers.
-4. Exactly 1 contextual link to the live tool (URL supplied in the user prompt).
-5. faq_json: exactly 5 unique edge-case Q&As. Never copy body paragraphs into FAQs.
-6. Every FAQ answer must add new value not in the body.
+4. Wrap the worked example exactly as:
+   <div class="worked-example"><h3>Worked Example: ...</h3>...steps and numbers...</div>
+   Our frontend renders this div as a highlighted indigo callout card.
+5. Include 2-3 natural contextual internal links: one to the primary tool and 1-2 to related tools listed in the user prompt, each as <a href="/en/tools/slug">Tool Name</a>.
+6. Include 2-3 clickable external authority links inside the relevant paragraphs, for example <a href="https://developer.mozilla.org/..." target="_blank" rel="noopener noreferrer">MDN Web Docs</a>. Prefer official standards and docs: MDN, NIST, RFCs, W3C.
+7. faq_json: exactly 5 unique edge-case Q&As. Never copy body paragraphs into FAQs.
+8. Every FAQ answer must add new value not in the body.
 
 META TITLE AND DESCRIPTION (natural, human, problem-focused):
 - seo_title: 50-60 characters, conversational English, states the outcome.
@@ -246,7 +250,7 @@ STRICT ANTI-SLOP RULES (NON-NEGOTIABLE):
 8. No clickbait, no invented statistics, no fake experts.
 9. Content must be specific to the tool - not generic filler.
 
-HTML TAGS ALLOWED: h2, h3, p, ul, ol, li, strong, em, a, blockquote, table, thead, tbody, tr, th, td, caption, code, pre.
+HTML TAGS ALLOWED: h2, h3, p, ul, ol, li, strong, em, a, blockquote, div (class="worked-example" only), table, thead, tbody, tr, th, td, caption, code, pre.
 No h1, no img, no figure, no svg in the writer (visuals added by Node 4).
 All <th> must have scope="col" or scope="row".
 Tables wrapped in <div style="overflow-x-auto"> for responsive containers.
@@ -276,8 +280,13 @@ Target keywords:
 - Long-tail: {long_tail_keywords}
 - LSI: {lsi_keywords}
 
-Include exactly one contextual link, written as:
-<a href="/en/tools/{tool_slug}">use {tool_title} directly</a>
+Contextual internal links (2-3 total, use the related-tools list above):
+<a href="/en/tools/{tool_slug}">{tool_title}</a>
+...and 1-2 links to related tools, e.g. <a href="/en/tools/related-slug">Related Tool</a>.
+
+External authority links (2-3 total, placed inside relevant paragraphs):
+<a href="https://developer.mozilla.org/..." target="_blank" rel="noopener noreferrer">MDN Web Docs</a>
+<a href="https://csrc.nist.gov/..." target="_blank" rel="noopener noreferrer">NIST</a>
 
 Return the JSON object now."""
 
