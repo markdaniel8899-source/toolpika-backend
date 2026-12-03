@@ -1,0 +1,266 @@
+"""Node 5 — Quality Gate & Auto-Repair.
+
+Scores the post 0-100 across strict checks. If score < 85, runs one
+targeted Auto-Repair LLM pass to fix exact failing checks.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+import structlog
+
+from app.config import settings
+
+log = structlog.get_logger(__name__)
+
+# Reuse the writer's LLM failover for repair.
+from .writer import _write_with_failover, _extract_json_from_response  # noqa: E402
+
+
+@dataclass
+class GateResult:
+    """Quality gate outcome."""
+
+    score: int
+    passed: bool
+    failures: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+
+def _word_count(html: str) -> int:
+    text = re.sub(r"<[^>]+>", " ", html or "")
+    text = re.sub(r"\s+", " ", text).strip()
+    return len(text.split()) if text else 0
+
+
+def _quick_answer_words(quick_answer: str) -> int:
+    return len((quick_answer or "").split())
+
+
+def _count_svg(html: str) -> int:
+    return len(re.findall(r"<svg\b", html or "", re.IGNORECASE))
+
+
+def _count_tables(html: str) -> int:
+    return len(re.findall(r"<table\b", html or "", re.IGNORECASE))
+
+
+def _count_internal_tool_links(html: str, tool_slug: str) -> int:
+    """Count links to /en/tools/[slug]."""
+    return len(re.findall(rf"/en/tools/{re.escape(tool_slug)}", html or ""))
+
+
+def _count_faqs(faq_json: list[dict[str, str]]) -> int:
+    return len(faq_json or [])
+
+
+def _has_duplicate_consecutive_words(html: str) -> bool:
+    text = re.sub(r"<[^>]+>", " ", html or "")
+    text = re.sub(r"\s+", " ", text).lower()
+    words = text.split()
+    for i in range(len(words) - 1):
+        if words[i] == words[i + 1]:
+            return True
+    return False
+
+
+def _has_duplicate_anchor_text(html: str) -> bool:
+    """Detect repeated anchor text like 'Tool Name Tool Name'."""
+    anchors = re.findall(r"<a[^>]*>(.*?)</a>", html or "", re.DOTALL | re.IGNORECASE)
+    seen: set[str] = set()
+    for anchor in anchors:
+        clean = re.sub(r"<[^>]+>", "", anchor).strip()
+        if clean in seen:
+            return True
+        seen.add(clean)
+    return False
+
+
+def run_quality_gate(
+    article: Any,
+    tool_slug: str,
+) -> GateResult:
+    """Score the article 0-100. Returns GateResult with failures."""
+    failures: list[str] = []
+    warnings: list[str] = []
+
+    # H01: Word count 900-1500.
+    wc = _word_count(article.content_html)
+    wc_ok = 900 <= wc <= 1500
+    if not wc_ok:
+        failures.append(f"H01: word count is {wc}, need 900-1500")
+
+    # H02: quick_answer 45-60 words.
+    qa_w = _quick_answer_words(article.quick_answer)
+    qa_ok = 45 <= qa_w <= 60
+    if not qa_ok:
+        failures.append(f"H02: quick_answer is {qa_w} words, need 45-60")
+
+    # H03: At least 1 SVG diagram.
+    svg_count = _count_svg(article.content_html)
+    svg_ok = svg_count >= 1
+    if not svg_ok:
+        failures.append(f"H03: no inline SVG diagrams found (need >= 1)")
+
+    # H04: At least 1 table.
+    table_count = _count_tables(article.content_html)
+    table_ok = table_count >= 1
+    if not table_ok:
+        failures.append("H04: no semantic HTML table found")
+
+    # H05: Internal tool links.
+    link_count = _count_internal_tool_links(article.content_html, tool_slug)
+    link_ok = link_count >= 1
+    if not link_ok:
+        failures.append(f"H05: no internal link to /en/tools/{tool_slug}")
+
+    # H06: No duplicate consecutive words.
+    if _has_duplicate_consecutive_words(article.content_html):
+        failures.append("H06: duplicate consecutive words detected")
+
+    # H07: No duplicate anchor text.
+    if _has_duplicate_anchor_text(article.content_html):
+        failures.append("H07: duplicate anchor text detected")
+
+    # H08: FAQ count 4-5.
+    faq_count = _count_faqs(article.faq_json)
+    faq_ok = 4 <= faq_count <= 5
+    if not faq_ok:
+        failures.append(f"H08: {faq_count} FAQs, need 4-5")
+
+    # H09: Sources present.
+    sources_count = len(article.sources_json or [])
+    sources_ok = sources_count >= 3
+    if not sources_ok:
+        failures.append(f"H09: {sources_count} sources, need >= 3")
+
+    # H10: Title length 30-70.
+    title_len = len(article.title or "")
+    title_ok = 30 <= title_len <= 70
+    if not title_ok:
+        failures.append(f"H10: title is {title_len} chars, need 30-70")
+
+    # Scoring: weighted categories.
+    weights = {
+        "structure": 25,   # H01, H02, H03, H04
+        "seo": 20,         # H05, H10
+        "quality": 20,     # H06, H07
+        "content": 15,     # H08
+        "research": 10,    # H09
+        "format": 10,      # SVG/table presence
+    }
+
+    checks = {
+        "structure": [wc_ok, qa_ok, svg_ok, table_ok],
+        "seo": [link_ok, title_ok],
+        "quality": [
+            not _has_duplicate_consecutive_words(article.content_html),
+            not _has_duplicate_anchor_text(article.content_html),
+        ],
+        "content": [faq_ok],
+        "research": [sources_ok],
+        "format": [svg_ok, table_ok],
+    }
+
+    score = 0.0
+    for category, weight in weights.items():
+        category_checks = checks[category]
+        if category_checks:
+            passed = sum(1 for c in category_checks if c)
+            score += weight * (passed / len(category_checks))
+
+    score = max(0, min(100, round(score)))
+    passed = score >= 85 and not failures
+
+    metrics = {
+        "word_count": wc,
+        "quick_answer_words": qa_w,
+        "svg_count": svg_count,
+        "table_count": table_count,
+        "internal_links": link_count,
+        "faq_count": faq_count,
+        "sources_count": sources_count,
+        "title_length": title_len,
+    }
+
+    result = GateResult(
+        score=score,
+        passed=passed,
+        failures=failures,
+        warnings=warnings,
+        metrics=metrics,
+    )
+
+    log.info(
+        "quality_gate_scored",
+        score=score,
+        passed=passed,
+        failures=failures,
+        metrics=metrics,
+    )
+    return result
+
+
+async def auto_repair(
+    article: Any,
+    tool_slug: str,
+    gate_result: GateResult,
+    research_bundle: Any,
+) -> Any:
+    """Run one targeted Auto-Repair LLM pass for failing checks."""
+    failures_text = "\n".join(f"- {f}" for f in gate_result.failures)
+
+    repair_prompt = f"""This article failed the quality gate. Fix ONLY these exact failures:
+
+{failures_text}
+
+Current article:
+TITLE: {article.title}
+SLUG: {article.slug}
+QUICK_ANSWER: {article.quick_answer}
+CONTENT: {article.content_html[:6000]}
+FAQ_JSON: {article.faq_json}
+SOURCES_JSON: {article.sources_json}
+
+Tool: {tool_slug}
+Research facts available: {len(research_bundle.facts if hasattr(research_bundle, 'facts') else [])}
+
+Return STRICT JSON with the same schema (title, slug, seo_title, seo_description, quick_answer, content_html, faq_json, sources_json).
+Fix only what is broken. Preserve everything else."""
+
+    system_prompt = """You are an expert editor fixing quality gate failures.
+Return STRICT JSON only. Fix the exact failures listed. Preserve all passing content.
+quick_answer must be 45-60 words. Word count 900-1500. No duplicate words or anchor text.
+Include at least 1 table and internal links to /en/tools/[slug]. FAQ: 4-5 unique Q&As."""
+
+    try:
+        response_text, provider, model = _write_with_failover(system_prompt, repair_prompt)
+        data = _extract_json_from_response(response_text)
+
+        repaired = type(article)(
+            title=data.get("title", article.title),
+            slug=data.get("slug", article.slug),
+            seo_title=data.get("seo_title", article.seo_title),
+            seo_description=data.get("seo_description", article.seo_description),
+            quick_answer=data.get("quick_answer", article.quick_answer),
+            content_html=data.get("content_html", article.content_html),
+            faq_json=data.get("faq_json", article.faq_json),
+            sources_json=data.get("sources_json", article.sources_json),
+            provider_used=f"{article.provider_used} -> {provider} (repaired)",
+            model_used=model,
+        )
+
+        log.info(
+            "auto_repair_complete",
+            provider=provider,
+            model=model,
+            original_score=gate_result.score,
+        )
+        return repaired
+    except Exception as exc:
+        log.error("auto_repair_failed", error=str(exc))
+        return article
