@@ -37,6 +37,8 @@ class ToolIdea(BaseModel):
     status: str = "new"
     created_at: str | None = None
 
+    model_config = {"extra": "ignore"}
+
 
 class ResearchResponse(BaseModel):
     """Result of a manual scout run."""
@@ -65,5 +67,22 @@ class ChatResponse(BaseModel):
 
 
 def as_idea(row: dict[str, Any]) -> dict[str, Any]:
-    """Normalise a Supabase row for the ToolIdea response model."""
-    return {key: value for key, value in row.items() if key in ToolIdea.model_fields}
+    """Normalise a Supabase row for the ToolIdea response model.
+
+    Older rows predate some columns, and the optional ones may be NULL. Every
+    field is coerced to the model default so a single sparse row can never
+    turn the whole ideas listing into a validation error.
+    """
+    payload: dict[str, Any] = {}
+    for key in ToolIdea.model_fields:
+        if key not in row:
+            continue
+        value = row[key]
+        if value is None:
+            continue
+        if key == "report_details" and not isinstance(value, dict):
+            continue
+        if key in {"estimated_difficulty", "search_volume", "competition", "status"}:
+            value = str(value)
+        payload[key] = value
+    return payload

@@ -20,7 +20,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 CORS_ORIGINS = [
     "https://toolpika.vercel.app",
     "http://localhost:3000",
+    "http://127.0.0.1:3000",
     "https://toolpika.site",
+    "https://www.toolpika.site",
 ]
 
 REQUIRED_KEYS = (
@@ -74,7 +76,7 @@ class Settings(BaseSettings):
     )
     researcher_nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
 
-    researcher_groq_model: str = "llama-3.1-8b-instant"
+    researcher_groq_model: str = "qwen/qwen3.8-27b"
     researcher_gemini_model: str = "gemini-3.8-flash"
     researcher_nvidia_model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 

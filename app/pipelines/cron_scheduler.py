@@ -9,7 +9,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from app.config import settings
-from app.pipelines.research_scout import run_research_scout
+from app.pipelines.research_scout import next_topic, run_research_scout
 
 log = structlog.get_logger(__name__)
 
@@ -18,10 +18,17 @@ scheduler = AsyncIOScheduler(timezone=timezone.utc)
 
 async def daily_research() -> None:
     """Run the scout once and keep the scheduler alive on failure."""
-    log.info("cron_research_scout_started")
+    # No fixed topic: the scout rotates through the underserved categories so
+    # each day looks at a different corner of the catalogue.
+    topic = next_topic()
+    log.info("cron_research_scout_started", topic=topic)
     try:
-        result = await run_research_scout()
-        log.info("cron_research_scout_finished", ideas=len(result.ideas))
+        result = await run_research_scout(topic)
+        log.info(
+            "cron_research_scout_finished",
+            ideas=len(result.ideas),
+            sources=result.sources_count,
+        )
     except Exception as exc:  # noqa: BLE001 - scheduler must not die
         log.error("cron_research_scout_failed", error=str(exc))
 

@@ -7,34 +7,42 @@ from fastapi.testclient import TestClient
 from app.api.endpoints import admin
 from app.main import app
 from app.pipelines import chat_engine, research_scout
-from app.pipelines.chat_engine import ChatResult, handle_chat
+from app.pipelines.chat_engine import ChatResult, classify_intent, handle_chat
 from app.services import context_builder, supabase_client
 
 client = TestClient(app)
 
 
-def test_context_builder_uses_supabase_tools(monkeypatch):
+def test_context_builder_uses_registry_and_supabase(monkeypatch):
     rows = [
         {"slug": "word-counter", "title": "Word Counter", "status": "live"},
         {"slug": "hidden-tool", "title": "Hidden", "status": "hidden"},
         {"slug": "json-formatter", "title": "JSON Formatter", "status": "published"},
+        {"slug": "brand-new-tool", "title": "Brand New Tool", "status": "live"},
     ]
     monkeypatch.setattr(supabase_client, "select", lambda *args: rows)
-    context = context_builder.get_existing_tools_context()
-    assert "Word Counter (slug: word-counter)" in context
-    assert "JSON Formatter (slug: json-formatter)" in context
-    assert "Hidden" not in context
-    assert "2 total" in context
+    tools = context_builder.get_existing_tools()
+    slugs = {tool["slug"] for tool in tools}
+
+    # The registry is the source of truth for what we ship.
+    assert "case-converter" in slugs
+    assert len(tools) >= 100
+    # Hidden tools stay out, live Supabase-only tools are added.
+    assert "hidden-tool" not in slugs
+    assert "brand-new-tool" in slugs
 
 
-def test_context_builder_falls_back_when_db_fails(monkeypatch):
+def test_context_builder_survives_db_outage(monkeypatch):
     def boom(*_args):
         raise RuntimeError("offline")
 
     monkeypatch.setattr(supabase_client, "select", boom)
+    tools = context_builder.get_existing_tools()
+    # The registry still describes the whole catalogue.
+    assert len(tools) == 100
     context = context_builder.get_existing_tools_context()
     assert "word-counter" in context
-    assert len(context_builder.get_existing_tools()) == 8
+    assert "Per category:" in context
 
 
 def test_system_prompt_contains_live_context():
@@ -43,6 +51,51 @@ def test_system_prompt_contains_live_context():
     assert "word-counter" in prompt
     assert "run_research" in prompt
     assert "Never suggest building a tool that already exists" in prompt
+
+
+def test_intent_classification():
+    assert classify_intent("hi") == "greeting"
+    assert classify_intent("Hello!") == "greeting"
+    assert classify_intent("thanks") == "greeting"
+    assert classify_intent("which category is weakest?") == "strategy"
+    assert classify_intent("what SEO angle should we take?") == "strategy"
+    assert classify_intent("research new tools") == "research"
+    assert classify_intent("find trending tools") == "research"
+    assert classify_intent("scout some niche ideas") == "research"
+
+
+async def test_greeting_never_triggers_research(monkeypatch):
+    monkeypatch.setattr(
+        chat_engine, "get_existing_tools_context", lambda: "- Word Counter (slug: word-counter)"
+    )
+    monkeypatch.setattr(chat_engine, "_call_model", lambda messages: "Hey! What should we look at?")
+
+    async def boom(*_args, **_kwargs):
+        raise AssertionError("a greeting must never start a web search")
+
+    monkeypatch.setattr(chat_engine, "run_research_scout", boom)
+    result = await handle_chat("hi")
+    assert result.action == "chat"
+    assert result.ideas == []
+    assert "Hey!" in result.reply
+
+
+async def test_strategy_question_never_triggers_research(monkeypatch):
+    monkeypatch.setattr(
+        chat_engine, "get_existing_tools_context", lambda: "- Word Counter (slug: word-counter)"
+    )
+    monkeypatch.setattr(
+        chat_engine, "_call_model", lambda messages: "Calculator is the biggest category."
+    )
+
+    async def boom(*_args, **_kwargs):
+        raise AssertionError("a strategy question must never start a web search")
+
+    monkeypatch.setattr(chat_engine, "run_research_scout", boom)
+    result = await handle_chat("which category is weakest?")
+    assert result.action == "chat"
+    assert result.ideas == []
+    assert "Calculator" in result.reply
 
 
 async def test_chat_mode_replies_conversationally(monkeypatch):
@@ -127,3 +180,12 @@ def test_chat_endpoint(monkeypatch):
     assert body["action"] == "run_research"
     assert body["ideas"][0]["tool_name"] == "Idea"
     assert body["context_tool_count"] == 8
+
+
+def test_status_endpoint_reports_providers():
+    response = client.get("/api/admin/status")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "tavily" in body
+    assert "providers" in body
+    assert body["registry_tools"] >= 100

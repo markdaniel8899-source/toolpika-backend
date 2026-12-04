@@ -8,11 +8,31 @@ from fastapi import APIRouter, HTTPException
 
 from app.api.models.requests import ChatRequest, IdeaStatusUpdate
 from app.api.models.responses import ChatResponse, ToolIdea, as_idea
+from app.config import settings
 from app.pipelines.chat_engine import ChatEngineError, handle_chat
 from app.pipelines.research_scout import ResearchScoutError
 from app.services import supabase_client
+from app.services.llm import provider_chain
+from app.services.tool_registry import load_registry_tools
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
+
+
+@router.get("/status")
+async def status() -> dict[str, Any]:
+    """Report backend connectivity so the admin dashboard can show a banner."""
+    providers = {provider["name"]: bool(provider["api_key"].strip()) for provider in provider_chain()}
+    tavily = bool(
+        (settings.researcher_tavily_api_key or settings.tavily_api_key or "").strip()
+    )
+    supabase_ok = bool(settings.supabase_url and settings.supabase_service_role_key)
+    return {
+        "ok": supabase_ok and tavily and any(providers.values()),
+        "supabase": supabase_ok,
+        "tavily": tavily,
+        "providers": providers,
+        "registry_tools": len(load_registry_tools()),
+    }
 
 
 @router.post("/chat", response_model=ChatResponse)

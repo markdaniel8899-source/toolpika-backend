@@ -1,4 +1,10 @@
-"""AI Strategist: RAG-aware chat with intent routing into the research pipeline."""
+"""AI Strategist: RAG-aware chat with a conversational intent gate.
+
+The gate runs **before** any web search. Greetings and strategy questions are
+answered straight from the tool registry using the primary LLM chain, so
+typing "hi" never triggers a Tavily crawl. Only an explicit request to
+research or scout new tools starts the research scout.
+"""
 
 from __future__ import annotations
 
@@ -8,17 +14,38 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-import httpx
 import structlog
 
 from app.config import settings
 from app.pipelines.research_scout import run_research_scout
 from app.services.context_builder import get_existing_tools_context
+from app.services.llm import LLMError, chat_completion
 
 log = structlog.get_logger(__name__)
 
-RESEARCH_HINT = re.compile(
-    r"\b(research|scout|trend(?:ing|s)?|find\s+(?:tool\s+)?ideas?|market\s+scan)\b",
+# A message that is only a greeting. These must never start a web search.
+GREETING_RE = re.compile(
+    r"^\s*(hi|hey|hello|yo|hiya|sup|heya|howdy|hi\s+there|hello\s+there|"
+    r"good\s+(morning|afternoon|evening)|good\s+day|"
+    r"how\s+are\s+you|how'?s\s+it\s+going|what'?s\s+up|whats\s+up|"
+    r"thanks|thank\s+you|thx|ty|ok|okay|cool|nice|great|awesome|perfect|"
+    r"bye|goodbye|see\s+you)\b[\s!.?]*$",
+    re.IGNORECASE,
+)
+
+# An explicit request to research or scout new tools.
+RESEARCH_RE = re.compile(
+    r"\b("
+    r"research|scout|market\s+scan|"
+    r"trend(?:ing|s)|"
+    r"discover\s+(?:new\s+)?(?:tools?|ideas?)|"
+    r"find\s+(?:me\s+)?(?:some\s+)?(?:new\s+|fresh\s+|niche\s+)?"
+    r"(?:tools?|ideas?|opportunit(?:y|ies))|"
+    r"look\s+for\s+(?:new\s+)?(?:tools?|ideas?)|"
+    r"suggest\s+(?:some\s+)?(?:new\s+)?(?:tools?|ideas?)|"
+    r"ideas?\s+(?:to\s+build|for\s+the\s+site)|"
+    r"what\s+(?:should\s+we|can\s+we)\s+build\s+next"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -39,8 +66,24 @@ class ChatResult:
     context_tool_count: int = 0
 
 
+def classify_intent(message: str) -> str:
+    """Classify a chat message before any web search happens.
+
+    Returns ``"greeting"``, ``"research"`` or ``"strategy"``. Only
+    ``"research"`` may reach the scout.
+    """
+    text = (message or "").strip()
+    if not text:
+        return "strategy"
+    if RESEARCH_RE.search(text):
+        return "research"
+    if GREETING_RE.match(text):
+        return "greeting"
+    return "strategy"
+
+
 def build_system_prompt(existing_tools_context: str) -> str:
-    """Build the RAG system prompt from the live tool catalogue."""
+    """Build the research-capable system prompt from the live tool catalogue."""
     return (
         "You are Toolpika's AI Strategist. \n"
         f"Current existing tools in our database: {existing_tools_context}\n"
@@ -49,6 +92,32 @@ def build_system_prompt(existing_tools_context: str) -> str:
         '2. If the user asks to research or find trends, output a specific JSON command: {"action": "run_research", "topic": "..."}.\n'
         "3. Otherwise, reply conversationally, giving strategic advice on tool building, SEO, and market demand.\n"
         "Keep chat replies concise and practical. Return only the JSON command when researching."
+    )
+
+
+def build_strategy_prompt(existing_tools_context: str) -> str:
+    """Build the prompt used for questions that must not trigger a web search."""
+    return (
+        "You are Toolpika's AI Strategist. Answer the admin's question directly.\n"
+        f"Live tool catalogue:\n{existing_tools_context}\n"
+        "Rules:\n"
+        "1. Use the catalogue above to ground every answer. Name concrete tools, "
+        "categories and counts when they are relevant.\n"
+        "2. Be concise and practical - 3 to 6 short sentences or a short list.\n"
+        "3. Reply in plain prose. Never output JSON, a command or a tool proposal "
+        "the admin did not ask for.\n"
+        "4. The user asked a question, not for a web search. Do not claim to have "
+        "searched the web."
+    )
+
+
+def build_greeting_prompt(existing_tools_context: str) -> str:
+    """Build the prompt used for a plain greeting."""
+    return (
+        "You are Toolpika's AI Strategist. The admin greeted you. Reply in one or "
+        "two friendly sentences and point at something concrete they can ask you "
+        f"about next.\nLive tool catalogue:\n{existing_tools_context}\n"
+        "Reply in plain prose. Never output JSON or a command."
     )
 
 
@@ -88,48 +157,80 @@ def _parse_decision(raw: str, message: str, mode: str | None) -> tuple[str, str 
     reply = cleaned
     if not reply:
         reply = "I can help you evaluate tool ideas, spot gaps and plan research."
-    if not action and mode != "research" and RESEARCH_HINT.search(message):
-        # Safety net if the model answered in prose to an obvious research command.
-        return "run_research", message.strip() or None, ""
     return "chat", None, reply
 
 
+def _clean_direct_reply(raw: str) -> str:
+    """Strip a model answer that is actually a command or an empty payload."""
+    cleaned = _strip_fences(raw)
+    if not cleaned:
+        return ""
+    if cleaned.startswith("{") and '"action"' in cleaned:
+        return ""
+    if cleaned.startswith("[") and '"tool_name"' in cleaned:
+        return ""
+    return cleaned
+
+
 def _call_model(messages: list[dict[str, str]]) -> str:
-    """Send the RAG prompt to Nemotron via httpx and return its text."""
-    if not settings.nvidia_nim_api_key:
-        raise ChatEngineError("NVIDIA_NIM_API_KEY is not configured.")
+    """Send the prompt to the research LLM chain and return its text."""
     try:
-        response = httpx.post(
-            settings.nemotron_endpoint,
-            headers={
-                "Authorization": f"Bearer {settings.nvidia_nim_api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": settings.nemotron_model,
-                "temperature": 0.4,
-                "max_tokens": 1800,
-                "chat_template_kwargs": {"enable_thinking": False},
-                "messages": messages,
-            },
-            timeout=90.0,
+        return chat_completion(
+            messages,
+            temperature=0.4,
+            max_tokens=1800,
+            purpose="strategist",
         )
-        response.raise_for_status()
-        return str(response.json()["choices"][0]["message"]["content"] or "")
-    except Exception as exc:  # noqa: BLE001
-        raise ChatEngineError(f"Strategist model call failed: {exc}") from exc
+    except LLMError as exc:
+        raise ChatEngineError(str(exc)) from exc
 
 
-def _fallback_reply(message: str) -> tuple[str, str | None, str]:
+def _fallback_reply(message: str, intent: str) -> tuple[str, str | None, str]:
     """Offline behaviour when the model is unavailable."""
-    if RESEARCH_HINT.search(message):
+    if intent == "research":
         return "run_research", message.strip() or None, ""
     return (
         "chat",
         None,
         "I can see the live tool catalogue in context. Ask me about a tool idea, "
-        "SEO angle or market demand, or tell me to research trending tools.",
+        "which category is weakest, an SEO angle or market demand, or tell me to "
+        "research trending tools.",
     )
+
+
+def _count_tools(context: str) -> int:
+    """Count the catalogue entries inside a rendered context block."""
+    return len(re.findall(r"^- .*\(slug: ", context, flags=re.MULTILINE))
+
+
+async def _answer_directly(
+    history_messages: list[dict[str, str]],
+    tools_context: str,
+    intent: str,
+) -> str:
+    """Answer a greeting or strategy question without touching the web."""
+    system = (
+        build_greeting_prompt(tools_context)
+        if intent == "greeting"
+        else build_strategy_prompt(tools_context)
+    )
+    payload: list[dict[str, str]] = [{"role": "system", "content": system}]
+    payload.extend(history_messages)
+
+    raw = await asyncio.to_thread(_call_model, payload)
+    reply = _clean_direct_reply(raw)
+    if reply:
+        return reply
+
+    # The model answered with a command despite the instruction. Ask once more.
+    retry = payload + [
+        {
+            "role": "user",
+            "content": "Answer in plain prose only. No JSON, no commands, no web search.",
+        }
+    ]
+    raw = await asyncio.to_thread(_call_model, retry)
+    return _clean_direct_reply(raw)
 
 
 async def handle_chat(
@@ -142,37 +243,64 @@ async def handle_chat(
     if not message:
         raise ChatEngineError("Write a message first.")
 
+    intent = classify_intent(message)
+    if mode == "research":
+        intent = "research"
+
     tools_context = await asyncio.to_thread(get_existing_tools_context)
-    system_prompt = build_system_prompt(tools_context)
-    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    tool_count = _count_tools(tools_context)
+
+    history_messages: list[dict[str, str]] = []
     for item in (history or [])[-10:]:
         role = "assistant" if item.get("role") == "assistant" else "user"
         content = str(item.get("content") or "").strip()[:2000]
         if content:
-            messages.append({"role": role, "content": content})
+            history_messages.append({"role": role, "content": content})
+
+    # ---- Conversational gate: no web search, no Tavily. -------------------
+    if intent in {"greeting", "strategy"}:
+        conversation = history_messages + [{"role": "user", "content": message}]
+        try:
+            reply = await _answer_directly(conversation, tools_context, intent)
+        except ChatEngineError as exc:
+            log.warning("strategist_model_failed", intent=intent, error=str(exc))
+            _, _, reply = _fallback_reply(message, intent)
+        if not reply:
+            _, _, reply = _fallback_reply(message, intent)
+        return ChatResult(reply=reply, action="chat", context_tool_count=tool_count)
+
+    # ---- Explicit research request: the scout may run. --------------------
+    system_prompt = build_system_prompt(tools_context)
+    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    messages.extend(history_messages)
     messages.append({"role": "user", "content": message})
 
     try:
         raw = await asyncio.to_thread(_call_model, messages)
     except ChatEngineError as exc:
-        log.warning("strategist_model_failed", error=str(exc))
-        action, topic, reply = _fallback_reply(message)
+        log.warning("strategist_model_failed", intent=intent, error=str(exc))
+        action, topic, _ = _fallback_reply(message, intent)
     else:
-        action, topic, reply = _parse_decision(raw, message, mode)
+        action, topic, _ = _parse_decision(raw, message, mode)
 
-    tool_count = len(re.findall(r"^- ", tools_context, flags=re.MULTILINE))
     if action != "run_research":
-        return ChatResult(reply=reply, action="chat", context_tool_count=tool_count)
+        # The model did not return a research command; use the message itself.
+        action, topic = "run_research", topic or message.strip() or None
 
-    log.info("strategist_triggered_research", topic=topic)
+    log.info("strategist_triggered_research", topic=topic, intent=intent)
     result = await run_research_scout(topic)
+    saved = len(result.ideas)
+    detail = result.detail or ""
+    reply = (
+        f"Research complete. I scouted {result.sources_count} sources and saved "
+        f"{saved} new tool idea{'s' if saved != 1 else ''} below."
+    )
+    if detail:
+        reply = f"{reply} {detail}"
     return ChatResult(
-        reply=(
-            f"Research complete. I scouted {result.sources_count} sources and saved "
-            f"{len(result.ideas)} new tool ideas below."
-        ),
+        reply=reply,
         action="run_research",
-        topic=topic,
+        topic=result.topic or topic,
         ideas=result.ideas,
         research={
             "sources_count": result.sources_count,
