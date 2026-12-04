@@ -183,6 +183,117 @@ def test_propose_ideas_parses_fenced_json(monkeypatch):
     prompt = captured["messages"][1]["content"]
     assert "Case Converter" in prompt
     assert "NEVER PROPOSE" in prompt
+    # The extractor must be told to bring evidence and a build plan.
+    assert "references" in captured["messages"][0]["content"]
+    assert "implementation_plan" in captured["messages"][0]["content"]
+
+
+def test_references_only_keep_real_sources():
+    sources = [
+        {"title": "Reddit thread", "url": "https://www.reddit.com/r/webdev/abc/", "content": "x"},
+        {"title": "HN thread", "url": "https://news.ycombinator.com/item?id=1", "content": "y"},
+    ]
+    raw = [
+        {"title": "Reddit thread", "url": "https://www.reddit.com/r/webdev/abc"},
+        {"title": "Invented", "url": "https://not-a-real-source.example/never"},
+    ]
+    references = research_scout._clean_references(raw, sources, "Some Tool")
+
+    assert len(references) == 1
+    assert references[0]["url"] == "https://www.reddit.com/r/webdev/abc"
+
+
+def test_references_fall_back_to_matching_sources():
+    sources = [
+        {"title": "Reddit: need a VAT calculator", "url": "https://reddit.com/1", "content": "vat"},
+        {"title": "HN: something else", "url": "https://news.ycombinator.com/2", "content": "unrelated"},
+    ]
+    references = research_scout._clean_references(None, sources, "VAT Calculator")
+
+    assert references
+    assert references[0]["url"] == "https://reddit.com/1"
+
+
+def test_implementation_plan_is_filled_in():
+    plan = research_scout._clean_plan(None, "VAT Calculator", "calculator")
+
+    assert plan["tech_stack"]
+    assert plan["inputs"]
+    assert len(plan["key_features"]) == 3
+    assert "vat calculator" in plan["target_keyword"].lower()
+
+
+def test_implementation_plan_uses_model_output():
+    raw = {
+        "tech_stack": "Canvas + WebAssembly",
+        "inputs": "A file",
+        "key_features": ["one", "two", "three"],
+        "target_keyword": "vat calculator online",
+    }
+    plan = research_scout._clean_plan(raw, "VAT Calculator", "calculator")
+
+    assert plan["tech_stack"] == "Canvas + WebAssembly"
+    assert plan["key_features"] == ["one", "two", "three"]
+    assert plan["target_keyword"] == "vat calculator online"
+
+
+def test_save_ideas_reports_database_errors(monkeypatch):
+    def boom(table, rows):
+        raise RuntimeError("column report_details does not exist")
+
+    monkeypatch.setattr(research_scout.supabase_client, "insert", boom)
+    try:
+        research_scout.save_ideas(
+            [
+                {
+                    "tool_name": "VAT Calculator",
+                    "category": "calculator",
+                    "why_trending": "signal",
+                    "short_description": "desc",
+                }
+            ]
+        )
+    except ResearchScoutError as exc:
+        assert "Supabase" in str(exc)
+    else:
+        raise AssertionError("expected ResearchScoutError")
+
+
+def test_save_ideas_reports_unverifiable_rows(monkeypatch):
+    monkeypatch.setattr(
+        research_scout.supabase_client,
+        "insert",
+        lambda table, rows: [dict(row, created_at="now") for row in rows],
+    )
+    monkeypatch.setattr(
+        research_scout.supabase_client,
+        "select_in",
+        lambda table, columns, column, values: [],
+    )
+    try:
+        research_scout.save_ideas(
+            [
+                {
+                    "tool_name": "VAT Calculator",
+                    "category": "calculator",
+                    "why_trending": "signal",
+                    "short_description": "desc",
+                }
+            ]
+        )
+    except ResearchScoutError as exc:
+        assert "read back" in str(exc)
+    else:
+        raise AssertionError("expected ResearchScoutError")
+
+
+def test_queries_cover_reddit_quora_and_hacker_news():
+    queries = research_scout.build_queries("CSV encoding")
+    joined = " ".join(queries)
+    assert "site:reddit.com" in joined
+    assert "site:quora.com" in joined
+    assert "ycombinator.com" in joined
+    assert "forum" in joined
 
 
 def test_propose_ideas_rejects_empty_output(monkeypatch):
@@ -207,7 +318,9 @@ async def test_run_research_scout_saves_ideas(monkeypatch):
         "search_volume": "Medium",
         "competition": "Low",
     }
-    monkeypatch.setattr(research_scout, "collect_sources", lambda queries=None: [{"url": "u"}])
+    monkeypatch.setattr(
+        research_scout, "collect_sources", lambda queries=None, exclusions=None: [{"url": "u"}]
+    )
     monkeypatch.setattr(
         research_scout, "propose_ideas", lambda sources, topic=None, exclusions=None: [idea]
     )
@@ -217,11 +330,16 @@ async def test_run_research_scout_saves_ideas(monkeypatch):
     )
     saved: list[dict[str, Any]] = []
 
-    def fake_upsert(table, rows, conflict):
+    def fake_insert(table, rows):
         saved.extend(rows)
         return rows
 
-    monkeypatch.setattr(research_scout.supabase_client, "upsert", fake_upsert)
+    monkeypatch.setattr(research_scout.supabase_client, "insert", fake_insert)
+    monkeypatch.setattr(
+        research_scout.supabase_client,
+        "select_in",
+        lambda table, columns, column, values: [{"id": row["id"]} for row in saved],
+    )
     result = await research_scout.run_research_scout()
 
     assert result.sources_count == 1
@@ -242,6 +360,9 @@ async def test_run_research_scout_drops_duplicates(monkeypatch):
     }
     monkeypatch.setattr(research_scout, "collect_sources", lambda queries=None: [{"url": "u"}])
     monkeypatch.setattr(
+        research_scout, "collect_sources", lambda queries=None, exclusions=None: [{"url": "u"}]
+    )
+    monkeypatch.setattr(
         research_scout, "propose_ideas", lambda sources, topic=None, exclusions=None: [idea]
     )
     monkeypatch.setattr(research_scout, "plan_queries", lambda topic, exclusions: ("q",))
@@ -254,7 +375,7 @@ async def test_run_research_scout_drops_duplicates(monkeypatch):
     def boom(*_args, **_kwargs):
         raise AssertionError("duplicates must never be saved")
 
-    monkeypatch.setattr(research_scout.supabase_client, "upsert", boom)
+    monkeypatch.setattr(research_scout.supabase_client, "insert", boom)
     result = await research_scout.run_research_scout()
 
     assert result.ideas == []

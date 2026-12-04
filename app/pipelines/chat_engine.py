@@ -34,19 +34,58 @@ GREETING_RE = re.compile(
 )
 
 # An explicit request to research or scout new tools.
-RESEARCH_RE = re.compile(
-    r"\b("
-    r"research|scout|market\s+scan|"
-    r"trend(?:ing|s)|"
-    r"discover\s+(?:new\s+)?(?:tools?|ideas?)|"
-    r"find\s+(?:me\s+)?(?:some\s+)?(?:new\s+|fresh\s+|niche\s+)?"
-    r"(?:tools?|ideas?|opportunit(?:y|ies))|"
-    r"look\s+for\s+(?:new\s+)?(?:tools?|ideas?)|"
-    r"suggest\s+(?:some\s+)?(?:new\s+)?(?:tools?|ideas?)|"
-    r"ideas?\s+(?:to\s+build|for\s+the\s+site)|"
-    r"what\s+(?:should\s+we|can\s+we)\s+build\s+next"
-    r")\b",
-    re.IGNORECASE,
+#
+# The list is deliberately broad. It has to catch plain English ("research new
+# tools"), shorthand ("webresearch", "web search", "search on web"), platform
+# names ("reddit", "quora", "twitter", "x.com", "forums") and Roman Urdu or
+# casual phrasing ("research karo", "ab ideas batao", "talash karo"). A
+# message like "ok now ab webresearch twitter reddit quroa..." must always
+# start a research run instead of falling back to a chat reply.
+RESEARCH_PATTERNS: tuple[str, ...] = (
+    # --- English: research verbs ------------------------------------------
+    r"\bresearch(?:ing|ed)?\b",
+    r"\bweb[\s\-_]*research\b",
+    r"\bweb[\s\-_]*search\b",
+    r"\bsearch(?:ing|es)?\s+(?:on|via|through|with|using)?\s*(?:the\s+)?web\b",
+    r"\bsearch(?:ing|es)?\s+(?:the\s+)?(?:internet|online)\b",
+    r"\bscout(?:ing|s)?\b",
+    r"\bdiscover\b",
+    r"\bhunt\s+for\b",
+    r"\bmarket\s+(?:scan|research)\b",
+    r"\b(?:look\s+up|search)\b[^.?!]{0,40}\b(?:reddit|quora|twitter|forums?)\b",
+    # --- Sources and platforms --------------------------------------------
+    r"\breddit\b",
+    # Matches quora and its common typos: quroa, qurora, qoura, qora.
+    r"\bq[uio0]?r?o?r?a\b",
+    r"\btwitter\b",
+    r"\bx\.com\b",
+    r"\bhacker\s*news\b",
+    r"\bycombinator\b",
+    r"\bstack\s*overflow\b",
+    r"\b(?:developer\s+)?forums?\b",
+    r"\bdiscourse\b",
+    # --- Trends and demand --------------------------------------------------
+    r"\btrending\b",
+    r"\bviral\b",
+    r"\buser\s+(?:needs?|pain|complaints?)\b",
+    r"\bwhat\s+(?:are\s+)?users?\s+(?:asking|want|need|complain(?:ing)?)",
+    r"\bpain\s+points?\b",
+    # --- Tool discovery -----------------------------------------------------
+    r"\bfind\s+(?:me\s+)?(?:some\s+)?(?:new\s+|fresh\s+|niche\s+)?(?:tools?|ideas?|opportunit(?:y|ies))\b",
+    r"\bnew\s+tool\s+ideas?\b",
+    r"\btool\s+ideas?\b",
+    r"\bideas?\s+(?:to\s+build|for\s+the\s+site|for\s+toolpika)\b",
+    r"\bwhat\s+(?:should\s+we|can\s+we)\s+build\b",
+    r"\bsuggest(?:ions?)?\s+(?:for\s+)?(?:new\s+)?(?:tools?|ideas?)\b",
+    r"\bsearch\s+(?:for\s+)?(?:tools?|ideas?)\b",
+    # --- Roman Urdu and casual phrasing -------------------------------------
+    r"\b(?:research|search|scout|talash|dhundh\w*|look)\s*(?:karo|kar\s*do|kardo|karein|karna|kare|kr)\b",
+    r"\bideas?\s+(?:do|dedo|de\s*do|dikhao|dikha\s*do|batao|bata\s*do)\b",
+    r"\b(?:batao|dikhao)\b[^.?!]{0,30}\bideas?\b",
+    r"\bnet\s+se\b",
+    r"\bonline\s+(?:dhundho|search|talash)\b",
+    r"\bgoogle\s+(?:it|karo|par)\b",
+    r"\b(?:ab|abhi|haan|ok|okay|chalo|phir|then)\b[^.?!]{0,60}\b(?:research|search|scout|talash|dhundh\w*|reddit|quora|twitter|forums?|ideas?|tools?)\b",
 )
 
 
@@ -66,6 +105,21 @@ class ChatResult:
     context_tool_count: int = 0
 
 
+def is_research_request(message: str) -> bool:
+    """Whether the message asks for a web research run.
+
+    This is the single source of truth for the research gate. The admin UI
+    mirrors the same patterns so it can show the right loading state before
+    the request is sent.
+    """
+    text = (message or "").strip()
+    if not text:
+        return False
+    return any(
+        re.search(pattern, text, re.IGNORECASE) for pattern in RESEARCH_PATTERNS
+    )
+
+
 def classify_intent(message: str) -> str:
     """Classify a chat message before any web search happens.
 
@@ -75,7 +129,7 @@ def classify_intent(message: str) -> str:
     text = (message or "").strip()
     if not text:
         return "strategy"
-    if RESEARCH_RE.search(text):
+    if is_research_request(text):
         return "research"
     if GREETING_RE.match(text):
         return "greeting"
@@ -293,7 +347,7 @@ async def handle_chat(
     detail = result.detail or ""
     reply = (
         f"Research complete. I scouted {result.sources_count} sources and saved "
-        f"{saved} new tool idea{'s' if saved != 1 else ''} below."
+        f"{saved} new tool idea{'s' if saved != 1 else ''} to Saved Research."
     )
     if detail:
         reply = f"{reply} {detail}"

@@ -64,6 +64,48 @@ def test_intent_classification():
     assert classify_intent("scout some niche ideas") == "research"
 
 
+def test_intent_classification_catches_shorthand_and_platforms():
+    for message in (
+        "webresearch",
+        "web research please",
+        "web search for tax tools",
+        "search on web for csv tools",
+        "check reddit for this",
+        "look on quora",
+        "scan twitter for complaints",
+        "look at x.com threads",
+        "check the forums",
+        "what is trending",
+        "find new tools for devops",
+        "new tool ideas please",
+        "what is the user need here",
+    ):
+        assert classify_intent(message) == "research", message
+
+
+def test_intent_classification_catches_roman_urdu():
+    for message in (
+        "ok now ab webresearch twitter reddit quroa",
+        "research karo",
+        "search karo please",
+        "scout kar do",
+        "ab ideas batao",
+        "talash karo new tools",
+        "net se search karo",
+    ):
+        assert classify_intent(message) == "research", message
+
+
+def test_intent_classification_keeps_chat_for_questions():
+    for message in (
+        "hi",
+        "which category is weakest?",
+        "how do I price a calculator tool?",
+        "what SEO angle should we take?",
+    ):
+        assert classify_intent(message) != "research", message
+
+
 async def test_greeting_never_triggers_research(monkeypatch):
     monkeypatch.setattr(
         chat_engine, "get_existing_tools_context", lambda: "- Word Counter (slug: word-counter)"

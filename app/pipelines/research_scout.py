@@ -79,14 +79,20 @@ CATEGORY_FOCUS: dict[str, str] = {
 PAIN_POINT_TEMPLATES: tuple[str, ...] = (
     'site:reddit.com "is there a free online tool" {topic}',
     'site:reddit.com "without uploading" {topic} tool',
-    'site:news.ycombinator.com {topic} "wish there was a tool"',
+    'site:quora.com "is there a free online tool" {topic}',
+    'site:quora.com "any tool to" {topic} online free',
+    'site:ycombinator.com {topic} "wish there was a tool"',
+    'site:news.ycombinator.com {topic} "build my own tool"',
     'site:stackoverflow.com {topic} "free online tool"',
+    '"developer forum" {topic} "is there a tool"',
 )
 
 SEARCH_QUERIES: tuple[str, ...] = (
     'site:reddit.com "need a tool for" OR "wish there was a tool"',
     'site:reddit.com "is there a calculator" OR "any tool to" utility',
     'site:quora.com "is there a tool that" online free calculator',
+    'site:ycombinator.com "Show HN" "tool I built" problem',
+    '"developer forum" "does anyone know a tool" OR "tool for this"',
     'site:producthunt.com "micro tool" OR "simple tool" browser utility',
 )
 
@@ -147,21 +153,32 @@ SYSTEM_PROMPT = (
     "   utilities, and accessibility or WCAG checkers.\n"
     "3. Rate competition as Low or Medium only. If many well-known online tools\n"
     "   already solve a problem, it is not a good idea - pick a narrower one.\n"
-    "4. Return ONLY a JSON array of 3 to 5 objects. Each object must have exactly\n"
+    "4. EVIDENCE IS REQUIRED. Every idea carries the real sources it came from:\n"
+    "   references is an array of 2 to 4 objects {\"title\": \"...\", \"url\": \"https://...\"}\n"
+    "   copied EXACTLY from the source snippets you were given (real Reddit, Quora,\n"
+    "   Hacker News or developer-forum URLs). Never invent, shorten or guess a URL.\n"
+    "5. BUILD PLAN IS REQUIRED. Every idea carries implementation_plan, an object\n"
+    "   with exactly these keys:\n"
+    "     tech_stack - the browser APIs and libraries to use, no server or upload.\n"
+    "     inputs - what the user pastes, picks or types.\n"
+    "     key_features - an array of exactly 3 short feature strings.\n"
+    "     target_keyword - the SEO keyword the tool page should target.\n"
+    "6. Return ONLY a JSON array of 3 to 5 objects. Each object must have exactly\n"
     "   these keys: tool_name (string), category (one of text, image, file, code,\n"
     "   converter, calculator, security), why_trending (string with the concrete\n"
     "   signal from the sources), short_description (1-2 sentences),\n"
     "   estimated_difficulty (Easy, Medium or Hard), search_volume (High, Medium,\n"
     "   Low or N/A), competition (Low or Medium), target_audience (one short\n"
-    "   string). No markdown."
+    "   string), references (array), implementation_plan (object). No markdown."
 )
 
 QUERY_PLANNER_PROMPT = (
     "You plan web searches for a tool-research scout. Given a focus area and the "
     "tools that are already built, return ONLY a JSON array of 4 to 6 search "
     "strings. Each string is one search query that finds people asking for a tool "
-    "that solves a specific problem. Prefer real forum pain points (reddit.com, "
-    "news.ycombinator.com, stackoverflow.com, quora.com) and the phrases "
+    "that solves a specific problem. Prefer real forum pain points on "
+    "reddit.com, quora.com, ycombinator.com, news.ycombinator.com, "
+    "stackoverflow.com and developer forums, and the phrases "
     '"is there a free online tool" and "without uploading". Never search for the '
     "tools listed as already built. No markdown, no commentary."
 )
@@ -246,7 +263,7 @@ def build_queries(topic: str | None = None) -> tuple[str, ...]:
     """Build scout queries, focused on real forum pain points."""
     focus = " ".join((topic or "").split()).strip() or next_topic()
     queries = [template.format(topic=focus) for template in PAIN_POINT_TEMPLATES]
-    queries.extend(SEARCH_QUERIES[:2])
+    queries.extend(SEARCH_QUERIES[:3])
     return tuple(queries)
 
 
@@ -371,8 +388,15 @@ def search_tavily(query: str) -> list[dict[str, Any]]:
     return results
 
 
-def collect_sources(queries: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
-    """Run all scout queries and de-duplicate the sources by URL."""
+def collect_sources(
+    queries: tuple[str, ...] | None = None,
+    exclusions: ExclusionSet | None = None,
+) -> list[dict[str, Any]]:
+    """Run all scout queries and de-duplicate the sources by URL.
+
+    Results that are simply about a tool we already ship are dropped, so the
+    model never reads a "Case Converter" thread and proposes a wrapper for it.
+    """
     collected: list[dict[str, Any]] = []
     seen: set[str] = set()
     for query in queries or build_queries():
@@ -380,10 +404,15 @@ def collect_sources(queries: tuple[str, ...] | None = None) -> list[dict[str, An
             key = item.get("url") or item.get("title") or ""
             if key and key in seen:
                 continue
+            if exclusions is not None:
+                title = str(item.get("title") or "")
+                if any(titles_match(title, existing) for existing in exclusions.titles):
+                    log.info("scout_source_dropped_duplicate", title=title[:120])
+                    continue
             if key:
                 seen.add(key)
             collected.append(item)
-    return collected[:30]
+    return collected[:40]
 
 
 def _extract_json(text: str) -> list[Any]:
@@ -413,7 +442,192 @@ def _stat(value: Any) -> str:
     return cleaned[:60]
 
 
-def _normalise_idea(item: Any) -> dict[str, Any] | None:
+# Browser-only defaults used when the model does not return a build plan.
+# They keep every saved idea shippable without inventing a backend.
+CATEGORY_PLAN: dict[str, dict[str, str]] = {
+    "file": {
+        "inputs": "A file the user picks from their device (text, config or spreadsheet)",
+        "tech_stack": "Vanilla JavaScript, FileReader API and a Web Worker",
+    },
+    "converter": {
+        "inputs": "Text, a file or a URL the user provides",
+        "tech_stack": "Vanilla JavaScript with Canvas and Blob object URLs",
+    },
+    "calculator": {
+        "inputs": "Numbers and select options the user types",
+        "tech_stack": "Vanilla JavaScript with Intl.NumberFormat",
+    },
+    "security": {
+        "inputs": "Text, a file or a URL the user wants checked",
+        "tech_stack": "Vanilla JavaScript with the Web Crypto API and a local parser",
+    },
+    "image": {
+        "inputs": "An image the user picks from their device",
+        "tech_stack": "Canvas, createImageBitmap and WebAssembly codecs",
+    },
+    "code": {
+        "inputs": "Code, JSON or a configuration snippet the user pastes",
+        "tech_stack": "Vanilla JavaScript in a Web Worker with the Clipboard API",
+    },
+    "text": {
+        "inputs": "Text the user pastes",
+        "tech_stack": "Vanilla JavaScript with the Clipboard API",
+    },
+}
+
+DEFAULT_FEATURES: tuple[str, ...] = (
+    "Runs entirely in the browser - nothing is uploaded",
+    "Instant results with copy and download actions",
+    "Responsive layout that works on a phone",
+)
+
+
+def _normalise_url(value: Any) -> str:
+    """Normalise a URL so model output can be matched against real sources."""
+    url = str(value or "").strip().strip(".,;)")
+    if not url:
+        return ""
+    if url.startswith("//"):
+        url = f"https:{url}"
+    elif not url.startswith(("http://", "https://")):
+        url = f"https://{url}"
+    return url.rstrip("/")
+
+
+def _source_title(url: str) -> str:
+    """A readable label for a source URL (host + path fragment)."""
+    cleaned = url.replace("https://", "").replace("http://", "").strip("/")
+    return cleaned.replace("/", " · ")[:120] or url
+
+
+def _clean_references(
+    raw: Any, sources: list[dict[str, Any]], tool_name: str
+) -> list[dict[str, str]]:
+    """Keep only references that point at a real Tavily result.
+
+    The model may only cite URLs it was actually given. Anything else is
+    dropped, and when the model cites nothing the best matching sources are
+    attached instead, so every saved idea carries real evidence.
+    """
+    allowed: dict[str, dict[str, Any]] = {}
+    for source in sources:
+        url = _normalise_url(source.get("url"))
+        if url:
+            allowed.setdefault(url, source)
+
+    references: list[dict[str, str]] = []
+    seen: set[str] = set()
+    if isinstance(raw, list):
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            url = _normalise_url(entry.get("url"))
+            if not url or url in seen:
+                continue
+            # Accept an exact hit or a prefix of a real source URL.
+            source = allowed.get(url)
+            if source is None:
+                source = next(
+                    (
+                        candidate
+                        for candidate in allowed
+                        if candidate.startswith(url) or url.startswith(candidate)
+                    ),
+                    None,
+                )
+                if source is None:
+                    continue
+                url = source
+            title = " ".join(str(entry.get("title") or "").split())[:200]
+            references.append(
+                {
+                    "title": title or _source_title(url),
+                    "url": url,
+                }
+            )
+            seen.add(url)
+
+    if not references:
+        references = _fallback_references(tool_name, sources)
+
+    return references[:5]
+
+
+def _fallback_references(
+    tool_name: str, sources: list[dict[str, Any]]
+) -> list[dict[str, str]]:
+    """Pick the sources that talk about the same problem as the idea."""
+    tokens = {token for token in normalise_title(tool_name).split() if len(token) > 2}
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for source in sources:
+        url = _normalise_url(source.get("url"))
+        if not url:
+            continue
+        haystack = f"{source.get('title', '')} {source.get('content', '')}".lower()
+        score = sum(1 for token in tokens if token in haystack)
+        scored.append((score, source))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    chosen = [source for score, source in scored if score > 0][:3]
+    if not chosen:
+        chosen = [source for _score, source in scored[:3]]
+
+    return [
+        {
+            "title": " ".join(str(source.get("title") or "").split())[:200]
+            or _source_title(_normalise_url(source.get("url"))),
+            "url": _normalise_url(source.get("url")),
+        }
+        for source in chosen
+        if _normalise_url(source.get("url"))
+    ]
+
+
+def _clean_plan(raw: Any, tool_name: str, category: str) -> dict[str, Any]:
+    """Normalise the implementation plan, filling gaps with safe defaults."""
+    plan: dict[str, Any] = {}
+    if isinstance(raw, dict):
+        plan["tech_stack"] = " ".join(str(raw.get("tech_stack") or "").split())[:240]
+        plan["inputs"] = " ".join(str(raw.get("inputs") or "").split())[:240]
+        plan["target_keyword"] = " ".join(
+            str(raw.get("target_keyword") or "").split()
+        )[:120]
+        features: list[str] = []
+        raw_features = raw.get("key_features")
+        if isinstance(raw_features, list):
+            for feature in raw_features:
+                text = " ".join(str(feature or "").split())[:140]
+                if text:
+                    features.append(text)
+        plan["key_features"] = features[:6]
+
+    defaults = CATEGORY_PLAN.get(category, CATEGORY_PLAN["text"])
+    if not plan.get("tech_stack"):
+        plan["tech_stack"] = defaults["tech_stack"]
+    if not plan.get("inputs"):
+        plan["inputs"] = defaults["inputs"]
+    if not plan.get("target_keyword"):
+        plan["target_keyword"] = f"free online {tool_name.lower()} tool"[:120]
+
+    features = list(plan.get("key_features") or [])
+    for feature in DEFAULT_FEATURES:
+        if len(features) >= 3:
+            break
+        if feature not in features:
+            features.append(feature)
+    plan["key_features"] = features[:6]
+
+    return {
+        "tech_stack": plan["tech_stack"],
+        "inputs": plan["inputs"],
+        "key_features": plan["key_features"],
+        "target_keyword": plan["target_keyword"],
+    }
+
+
+def _normalise_idea(
+    item: Any, sources: list[dict[str, Any]] | None = None
+) -> dict[str, Any] | None:
     """Keep only the fields needed by the tool_ideas table."""
     if not isinstance(item, dict):
         return None
@@ -434,6 +648,20 @@ def _normalise_idea(item: Any) -> dict[str, Any] | None:
     search_volume = _stat(item.get("search_volume"))
     competition = _stat(item.get("competition"))
     target_audience = " ".join(str(item.get("target_audience") or "").split())[:300]
+
+    details = item.get("report_details")
+    details = details if isinstance(details, dict) else {}
+    references = _clean_references(
+        details.get("references") or item.get("references"),
+        sources or [],
+        name,
+    )
+    implementation_plan = _clean_plan(
+        details.get("implementation_plan") or item.get("implementation_plan"),
+        name,
+        category,
+    )
+
     return {
         "tool_name": name,
         "category": category,
@@ -447,6 +675,8 @@ def _normalise_idea(item: Any) -> dict[str, Any] | None:
             "competition": competition,
             "target_audience": target_audience or "General browser users",
             "estimated_difficulty": difficulty,
+            "references": references,
+            "implementation_plan": implementation_plan,
         },
     }
 
@@ -512,7 +742,7 @@ def propose_ideas(
     ideas: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in _extract_json(str(content)):
-        idea = _normalise_idea(item)
+        idea = _normalise_idea(item, sources)
         if not idea:
             continue
         key = idea["tool_name"].lower()
@@ -528,7 +758,12 @@ def propose_ideas(
 
 
 def save_ideas(ideas: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Insert proposed ideas into Supabase with status 'new'."""
+    """Insert proposed ideas into Supabase and return the stored rows.
+
+    The insert uses only columns that exist in ``tool_ideas``. Any database
+    error is logged with the payload and re-raised, and the saved rows are
+    read back so a run can never report "saved" for rows that are not there.
+    """
     rows: list[dict[str, Any]] = [
         {
             "id": str(uuid4()),
@@ -537,11 +772,52 @@ def save_ideas(ideas: list[dict[str, Any]]) -> list[dict[str, Any]]:
         }
         for idea in ideas
     ]
+    if not rows:
+        return []
+
     try:
-        saved = supabase_client.upsert("tool_ideas", rows, "id")
+        inserted = supabase_client.insert("tool_ideas", rows)
     except Exception as exc:  # noqa: BLE001
-        raise ResearchScoutError(f"Could not save tool ideas: {exc}") from exc
-    return saved or rows
+        log.error(
+            "research_scout_save_failed",
+            rows=len(rows),
+            error=str(exc),
+            names=[row.get("tool_name") for row in rows],
+        )
+        raise ResearchScoutError(f"Could not save tool ideas to Supabase: {exc}") from exc
+
+    if not inserted:
+        log.error("research_scout_save_empty", rows=len(rows))
+        raise ResearchScoutError(
+            "Supabase accepted the request but returned no rows, so the ideas "
+            "were not saved."
+        )
+
+    saved_ids = [str(row.get("id")) for row in inserted if row.get("id")]
+    try:
+        visible = supabase_client.select_in(
+            "tool_ideas", "id,tool_name,created_at", "id", saved_ids
+        )
+    except Exception as exc:  # noqa: BLE001 - verification is best effort
+        log.warning("research_scout_save_verify_failed", error=str(exc))
+        visible = []
+
+    if saved_ids and len(visible) != len(saved_ids):
+        log.error(
+            "research_scout_save_verify_mismatch",
+            expected=len(saved_ids),
+            visible=len(visible),
+        )
+        raise ResearchScoutError(
+            "The ideas were written but could not be read back from Supabase."
+        )
+
+    log.info(
+        "research_scout_saved",
+        count=len(inserted),
+        names=[row.get("tool_name") for row in inserted],
+    )
+    return inserted
 
 
 async def run_research_scout(topic: str | None = None) -> ResearchResult:
@@ -549,7 +825,7 @@ async def run_research_scout(topic: str | None = None) -> ResearchResult:
     focus = " ".join((topic or "").split()).strip() or next_topic()
     exclusions = await asyncio.to_thread(collect_exclusions)
     queries = await asyncio.to_thread(plan_queries, focus, exclusions)
-    sources = await asyncio.to_thread(collect_sources, queries)
+    sources = await asyncio.to_thread(collect_sources, queries, exclusions)
     if not sources:
         raise ResearchScoutError("All web searches failed. Check RESEARCHER_TAVILY_API_KEY.")
 

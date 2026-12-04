@@ -36,6 +36,39 @@ def upsert(table: str, rows: list[dict[str, Any]], on_conflict: str) -> list[dic
         raise
 
 
+def insert(table: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Insert rows and return exactly what the database stored.
+
+    A failed write is never swallowed: the error, the row count and the
+    offending payload are logged before the exception is re-raised, so a lost
+    research run is visible in the logs instead of silently disappearing.
+    """
+    if not rows:
+        return []
+    try:
+        response = get_client().table(table).insert(rows).execute()
+    except Exception as exc:
+        log.error(
+            "supabase_insert_failed",
+            table=table,
+            rows=len(rows),
+            error=str(exc),
+            payload=rows,
+        )
+        raise
+
+    inserted = list(response.data or [])
+    if len(inserted) != len(rows):
+        log.warning(
+            "supabase_insert_partial",
+            table=table,
+            expected=len(rows),
+            inserted=len(inserted),
+        )
+    log.info("supabase_insert_ok", table=table, inserted=len(inserted))
+    return inserted
+
+
 def select(table: str, columns: str = "*") -> list[dict[str, Any]]:
     """Select rows from a Supabase table."""
     try:
@@ -43,6 +76,27 @@ def select(table: str, columns: str = "*") -> list[dict[str, Any]]:
         return list(response.data or [])
     except Exception as exc:
         log.error("supabase_select_failed", table=table, error=str(exc))
+        raise
+
+
+def select_in(
+    table: str, columns: str, column: str, values: list[Any]
+) -> list[dict[str, Any]]:
+    """Select the rows whose column matches any of the given values."""
+    if not values:
+        return []
+    try:
+        response = (
+            get_client().table(table).select(columns).in_(column, values).execute()
+        )
+        return list(response.data or [])
+    except Exception as exc:
+        log.error(
+            "supabase_select_in_failed",
+            table=table,
+            column=column,
+            error=str(exc),
+        )
         raise
 
 
