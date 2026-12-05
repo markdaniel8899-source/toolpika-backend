@@ -37,7 +37,7 @@ async def status() -> dict[str, Any]:
 
 @router.post("/chat", response_model=ChatResponse)
 async def chat(payload: ChatRequest) -> ChatResponse:
-    """Chat with the RAG-aware strategist; research commands trigger the scout."""
+    """Chat with Ultron; the model routes the turn and may trigger the scout."""
     history = [item.model_dump() for item in payload.history]
     try:
         result = await handle_chat(payload.message, payload.mode, history)
@@ -46,7 +46,9 @@ async def chat(payload: ChatRequest) -> ChatResponse:
     return ChatResponse(
         reply=result.reply,
         action=result.action,
+        mode=result.mode,
         topic=result.topic,
+        target=result.target,
         ideas=result.ideas,
         research=result.research,
         context_tool_count=result.context_tool_count,

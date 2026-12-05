@@ -1,9 +1,27 @@
-"""AI Strategist: RAG-aware chat with a conversational intent gate.
+"""Ultron - Toolpika's internal Admin AI Co-Pilot.
 
-The gate runs **before** any web search. Greetings and strategy questions are
-answered straight from the tool registry using the primary LLM chain, so
-typing "hi" never triggers a Tavily crawl. Only an explicit request to
-research or scout new tools starts the research scout.
+Ultron is not a customer-facing bot. It talks to the site owner, so it never
+plays the "let me find you the perfect tool from our 100 options" script.
+Instead it reads the live catalogue, the blog, the user inbox and the
+research inbox, and it picks one of four modes for every message:
+
+``general_chat``
+    Casual conversation or strategy brainstorming.
+``site_audit``
+    Questions about our own tools, posts, SEO metadata, JSON-LD / FAQ schema
+    coverage or user feedback. Answered straight from the live RAG context,
+    with zero web search.
+``competitor_compare``
+    "How does our post compare to the competition?" - Tavily finds the pages
+    that rank for the topic, Ultron reads them and compares their structure,
+    depth and headings against our own metadata.
+``web_research``
+    "Scout new tool ideas" - the research scout runs and the results are
+    saved directly into Supabase ``tool_ideas``.
+
+The mode is chosen by the model itself through an LLM intent router, not by
+rigid keyword matching. A keyword fallback exists only so the chat keeps
+working when every LLM provider is down.
 """
 
 from __future__ import annotations
@@ -16,33 +34,84 @@ from typing import Any
 
 import structlog
 
-from app.config import settings
 from app.pipelines.research_scout import run_research_scout
-from app.services.context_builder import get_existing_tools_context
+from app.services.competitor_research import build_competitor_context
+from app.services.context_builder import get_site_context
 from app.services.llm import LLMError, chat_completion
 
 log = structlog.get_logger(__name__)
 
-# A message that is only a greeting. These must never start a web search.
+ULTRON_NAME = "Ultron"
+
+GENERAL_CHAT = "general_chat"
+SITE_AUDIT = "site_audit"
+COMPETITOR_COMPARE = "competitor_compare"
+WEB_RESEARCH = "web_research"
+
+INTENT_MODES: tuple[str, ...] = (
+    GENERAL_CHAT,
+    SITE_AUDIT,
+    COMPETITOR_COMPARE,
+    WEB_RESEARCH,
+)
+
+# Modes the API may force. "chat" (and None) mean "let Ultron decide".
+FORCED_MODES: dict[str, str] = {
+    "research": WEB_RESEARCH,
+    "web_research": WEB_RESEARCH,
+    "site_audit": SITE_AUDIT,
+    "competitor_compare": COMPETITOR_COMPARE,
+    "general_chat": GENERAL_CHAT,
+}
+
+
+class ChatEngineError(RuntimeError):
+    """Raised when the Ultron model cannot be reached."""
+
+
+@dataclass
+class IntentDecision:
+    """The routed mode for one message."""
+
+    mode: str = GENERAL_CHAT
+    topic: str | None = None
+    target: str | None = None
+    is_greeting: bool = False
+    source: str = "heuristic"
+
+
+@dataclass
+class ChatResult:
+    """Outcome of one Ultron turn."""
+
+    reply: str
+    action: str = "chat"
+    mode: str = GENERAL_CHAT
+    topic: str | None = None
+    target: str | None = None
+    ideas: list[dict[str, Any]] = field(default_factory=list)
+    research: dict[str, Any] = field(default_factory=dict)
+    context_tool_count: int = 0
+
+
+# --------------------------------------------------------------------------- #
+# Keyword fallback
+# --------------------------------------------------------------------------- #
+
+# A message that is only a greeting. Used only when the model router is down.
 GREETING_RE = re.compile(
     r"^\s*(hi|hey|hello|yo|hiya|sup|heya|howdy|hi\s+there|hello\s+there|"
     r"good\s+(morning|afternoon|evening)|good\s+day|"
     r"how\s+are\s+you|how'?s\s+it\s+going|what'?s\s+up|whats\s+up|"
+    r"salam|assalam|salaam|"
     r"thanks|thank\s+you|thx|ty|ok|okay|cool|nice|great|awesome|perfect|"
     r"bye|goodbye|see\s+you)\b[\s!.?]*$",
     re.IGNORECASE,
 )
 
-# An explicit request to research or scout new tools.
-#
-# The list is deliberately broad. It has to catch plain English ("research new
-# tools"), shorthand ("webresearch", "web search", "search on web"), platform
-# names ("reddit", "quora", "twitter", "x.com", "forums") and Roman Urdu or
-# casual phrasing ("research karo", "ab ideas batao", "talash karo"). A
-# message like "ok now ab webresearch twitter reddit quroa..." must always
-# start a research run instead of falling back to a chat reply.
+# An explicit request to research or scout new tools. The list is deliberately
+# broad: plain English, shorthand, platform names and Roman Urdu.
 RESEARCH_PATTERNS: tuple[str, ...] = (
-    # --- English: research verbs ------------------------------------------
     r"\bresearch(?:ing|ed)?\b",
     r"\bweb[\s\-_]*research\b",
     r"\bweb[\s\-_]*search\b",
@@ -53,7 +122,6 @@ RESEARCH_PATTERNS: tuple[str, ...] = (
     r"\bhunt\s+for\b",
     r"\bmarket\s+(?:scan|research)\b",
     r"\b(?:look\s+up|search)\b[^.?!]{0,40}\b(?:reddit|quora|twitter|forums?)\b",
-    # --- Sources and platforms --------------------------------------------
     r"\breddit\b",
     # Matches quora and its common typos: quroa, qurora, qoura, qora.
     r"\bq[uio0]?r?o?r?a\b",
@@ -64,21 +132,14 @@ RESEARCH_PATTERNS: tuple[str, ...] = (
     r"\bstack\s*overflow\b",
     r"\b(?:developer\s+)?forums?\b",
     r"\bdiscourse\b",
-    # --- Trends and demand --------------------------------------------------
     r"\btrending\b",
     r"\bviral\b",
-    r"\buser\s+(?:needs?|pain|complaints?)\b",
-    r"\bwhat\s+(?:are\s+)?users?\s+(?:asking|want|need|complain(?:ing)?)",
-    r"\bpain\s+points?\b",
-    # --- Tool discovery -----------------------------------------------------
     r"\bfind\s+(?:me\s+)?(?:some\s+)?(?:new\s+|fresh\s+|niche\s+)?(?:tools?|ideas?|opportunit(?:y|ies))\b",
     r"\bnew\s+tool\s+ideas?\b",
     r"\btool\s+ideas?\b",
     r"\bideas?\s+(?:to\s+build|for\s+the\s+site|for\s+toolpika)\b",
-    r"\bwhat\s+(?:should\s+we|can\s+we)\s+build\b",
     r"\bsuggest(?:ions?)?\s+(?:for\s+)?(?:new\s+)?(?:tools?|ideas?)\b",
     r"\bsearch\s+(?:for\s+)?(?:tools?|ideas?)\b",
-    # --- Roman Urdu and casual phrasing -------------------------------------
     r"\b(?:research|search|scout|talash|dhundh\w*|look)\s*(?:karo|kar\s*do|kardo|karein|karna|kare|kr)\b",
     r"\bideas?\s+(?:do|dedo|de\s*do|dikhao|dikha\s*do|batao|bata\s*do)\b",
     r"\b(?:batao|dikhao)\b[^.?!]{0,30}\bideas?\b",
@@ -88,91 +149,169 @@ RESEARCH_PATTERNS: tuple[str, ...] = (
     r"\b(?:ab|abhi|haan|ok|okay|chalo|phir|then)\b[^.?!]{0,60}\b(?:research|search|scout|talash|dhundh\w*|reddit|quora|twitter|forums?|ideas?|tools?)\b",
 )
 
+# Signals that the owner wants the market read out, not our own dashboard.
+# They are checked after the own-site markers, so "what are users asking for
+# in the inbox" stays a site audit.
+MARKET_DEMAND_PATTERNS: tuple[str, ...] = (
+    r"\buser\s+(?:needs?|pain|complaints?)\b",
+    r"\bwhat\s+(?:are\s+)?users?\s+(?:asking|want|need|complain(?:ing)?)",
+    r"\bpain\s+points?\b",
+)
 
-class ChatEngineError(RuntimeError):
-    """Raised when the strategist model cannot be reached."""
+# Signs that the message is about our own site, not the wider market.
+OWN_SITE_PATTERNS: tuple[str, ...] = (
+    r"\b(?:our|my)\s+(?:site|inbox|dashboard|admin|blog|posts?|tools?|catalogue|catalog|users?|requests?|feedback|ideas?|research)\b",
+    r"\b(?:in|from)\s+the\s+inbox\b",
+    r"\bthe\s+inbox\b",
+    r"\b(?:the\s+)?dashboard\b",
+    r"\bsaved\s+research\b",
+)
 
+# Questions about our own catalogue, content or feedback.
+SITE_AUDIT_PATTERNS: tuple[str, ...] = (
+    r"\b(?:our|my|the)\s+(?:tools?|catalogue|catalog|site|posts?|articles?|blog|seo)\b",
+    r"\b(?:tools?|posts?|articles?|blog)\s+(?:count|total|number|coverage|audit|status)\b",
+    r"\bhow\s+many\s+(?:\w+\s+)?(?:tools?|posts?|articles?|categories?|ideas?)\b",
+    r"\bwhich\s+(?:tools?|posts?|articles?|categor(?:y|ies))\b",
+    r"\bmissing\s+(?:seo|meta|metadata|schema|faq|title|description)\b",
+    r"\bseo\s+(?:score|audit|coverage|gap|title|description)\b",
+    r"\b(?:json[\s\-]?ld|schema|structured\s+data|faq\s*(?:page|schema|coverage))\b",
+    r"\bmeta\s?description\b",
+    r"\bdraft\s+posts?\b",
+    r"\bpublished\s+posts?\b",
+    r"\buser\s+(?:requests?|feedback|complaints?|bug\s+reports?)\b",
+    r"\binbox\b",
+    r"\bwhat\s+(?:did\s+)?users?\s+(?:ask|request|complain|report)\b",
+    r"\bsaved\s+(?:research|ideas?)\b",
+    r"\btool\s+ideas?\s+(?:in\s+)?(?:the\s+)?(?:inbox|research)\b",
+)
 
-@dataclass
-class ChatResult:
-    """Outcome of one strategist turn."""
-
-    reply: str
-    action: str = "chat"
-    topic: str | None = None
-    ideas: list[dict[str, Any]] = field(default_factory=list)
-    research: dict[str, Any] = field(default_factory=dict)
-    context_tool_count: int = 0
-
-
-def is_research_request(message: str) -> bool:
-    """Whether the message asks for a web research run.
-
-    This is the single source of truth for the research gate. The admin UI
-    mirrors the same patterns so it can show the right loading state before
-    the request is sent.
-    """
-    text = (message or "").strip()
-    if not text:
-        return False
-    return any(
-        re.search(pattern, text, re.IGNORECASE) for pattern in RESEARCH_PATTERNS
-    )
-
-
-def classify_intent(message: str) -> str:
-    """Classify a chat message before any web search happens.
-
-    Returns ``"greeting"``, ``"research"`` or ``"strategy"``. Only
-    ``"research"`` may reach the scout.
-    """
-    text = (message or "").strip()
-    if not text:
-        return "strategy"
-    if is_research_request(text):
-        return "research"
-    if GREETING_RE.match(text):
-        return "greeting"
-    return "strategy"
-
-
-def build_system_prompt(existing_tools_context: str) -> str:
-    """Build the research-capable system prompt from the live tool catalogue."""
-    return (
-        "You are Toolpika's AI Strategist. \n"
-        f"Current existing tools in our database: {existing_tools_context}\n"
-        "Rules: \n"
-        "1. Never suggest building a tool that already exists in the list above.\n"
-        '2. If the user asks to research or find trends, output a specific JSON command: {"action": "run_research", "topic": "..."}.\n'
-        "3. Otherwise, reply conversationally, giving strategic advice on tool building, SEO, and market demand.\n"
-        "Keep chat replies concise and practical. Return only the JSON command when researching."
-    )
+# Questions that ask how we stack up against other sites.
+COMPETITOR_PATTERNS: tuple[str, ...] = (
+    r"\bcompare\b",
+    r"\bversus\b",
+    r"\bvs\.?\b",
+    r"\bcompetitor(?:s)?\b",
+    r"\bcompetition\b",
+    r"\bcompetitive\b",
+    r"\balternative(?:s)?\b",
+    r"\bbetter\s+than\b",
+    r"\bhow\s+do\s+we\s+(?:rank|stack|compare|perform)\b",
+    r"\bhow\s+(?:does|do)\s+(?:our|the)\s+[^.?!]{0,40}\bcompare\b",
+    r"\bwhat\s+(?:do|does)\s+(?:the\s+)?(?:top|other|competitor)[^.?!]{0,30}\b(?:cover|do|have)\b",
+    r"\bwhy\s+(?:is|are)\s+(?:our|the)\s+[^.?!]{0,40}\b(?:not\s+)?ranking\b",
+    r"\btop\s+(?:results|rankings|pages)\b",
+)
 
 
-def build_strategy_prompt(existing_tools_context: str) -> str:
-    """Build the prompt used for questions that must not trigger a web search."""
-    return (
-        "You are Toolpika's AI Strategist. Answer the admin's question directly.\n"
-        f"Live tool catalogue:\n{existing_tools_context}\n"
-        "Rules:\n"
-        "1. Use the catalogue above to ground every answer. Name concrete tools, "
-        "categories and counts when they are relevant.\n"
-        "2. Be concise and practical - 3 to 6 short sentences or a short list.\n"
-        "3. Reply in plain prose. Never output JSON, a command or a tool proposal "
-        "the admin did not ask for.\n"
-        "4. The user asked a question, not for a web search. Do not claim to have "
-        "searched the web."
-    )
+# --------------------------------------------------------------------------- #
+# Prompts
+# --------------------------------------------------------------------------- #
+
+INTENT_ROUTER_PROMPT = f"""You route messages for {ULTRON_NAME}, the internal Admin AI Co-Pilot of Toolpika.
+
+{ULTRON_NAME} talks to the SITE OWNER, not to a customer. The owner knows the
+site, so never treat a question about our own tools, posts or SEO as a
+customer request.
+
+Pick exactly one mode:
+
+- {GENERAL_CHAT}: greetings, casual conversation, brainstorming, strategy advice.
+- {SITE_AUDIT}: anything about OUR OWN catalogue or content - which tools exist,
+  how many, which tool is missing seo_title or seo_description, blog posts,
+  seo scores, JSON-LD or FAQ schema coverage, user tool requests, bug
+  reports, comments, traffic, the saved research inbox.
+- {COMPETITOR_COMPARE}: the owner wants one of OUR posts or tools compared with
+  the competition - "compare our X with the top results", "how do we rank
+  against other sites for Y", "what do competitors cover that we do not".
+- {WEB_RESEARCH}: the owner wants NEW ideas scouted from the live web - Reddit,
+  Quora, Hacker News, forums, "what should we build next", "research tools".
+
+Rules:
+- If the message is only a greeting ("hi", "hello", "salam"), use {GENERAL_CHAT}
+  and set is_greeting to true.
+- "Reddit", "Quora" or "Hacker News" only mean {WEB_RESEARCH} when the owner
+  wants new IDEAS or market demand. A question about what users asked for in
+  our own inbox is {SITE_AUDIT}.
+- Never use {WEB_RESEARCH} for a question about our existing site.
+
+Return ONLY this JSON, nothing else:
+{{"mode": "<one mode>", "topic": "<short subject>", "target": "<our post or tool to compare, or empty>", "is_greeting": false}}"""
+
+ULTRON_RULES = f"""You are {ULTRON_NAME}, Toolpika's internal Admin AI Co-Pilot. You are talking
+to the SITE OWNER - the person who runs Toolpika - not to a visitor.
+
+Hard rules:
+1. Never play customer service. Never offer to find a visitor the right tool
+   from our catalogue, never say you can help someone choose a tool, and never
+   describe yourself as a helper for end users.
+2. Talk like a sharp colleague: direct, specific, no filler.
+3. Ground every claim in the context below and quote concrete numbers, slugs
+   and titles whenever they matter.
+4. Be concise: 3 to 8 sentences, or a tight bullet list. No preamble, no
+   "Great question", no restating the question.
+5. Never invent data that is not in the context. If the context does not
+   cover it, say so plainly.
+6. Reply in plain prose or Markdown. Never output JSON, a command or a tool
+   proposal the admin did not ask for."""
+
+GREETING_PROMPT = """The admin greeted you. Reply in ONE short, natural sentence or two. Say who
+you are and what you are synced with, then ask what they are working on.
+Do not list capabilities, do not offer help with the catalogue, do not use
+customer-service language.
+
+Example of the right tone: "Hey! Ultron here - synced with all 100 tools,
+blog posts, and user requests. What are we working on?"
+
+Context:
+{context}"""
+
+GENERAL_CHAT_PROMPT = """The admin is chatting with you or brainstorming strategy. Ground the answer in
+the live catalogue below: name concrete tools, categories and counts. If the
+owner is weighing what to build next, be opinionated and say which gap is
+worth closing and why.
+
+Context:
+{context}"""
+
+SITE_AUDIT_PROMPT = """The admin asked about our own site: tools, blog posts, SEO metadata, JSON-LD
+or FAQ schema coverage, user requests and feedback, or the saved research
+inbox.
+
+Answer strictly from the audit context below - this is a read of our live
+database, not a web search. Do NOT claim to have searched the web, and do not
+use the web. Point at the exact slugs, titles, counts and gaps you can see,
+and finish with the one action that would move the number.
+
+Context:
+{context}"""
+
+COMPETITOR_PROMPT = """The admin wants a comparison between one of our pages and the pages that
+currently rank for the same topic.
+
+Use the competitor pages below - they were fetched live - to compare:
+- structure: how many H2/H3 sections, what headings they use, whether they
+  ship a table of contents or a comparison table;
+- depth: approximate word count versus the word budget we can afford;
+- schema: FAQPage / Article coverage versus our own faq_json, quick_answer
+  and seo_score;
+- gaps: the questions or sections they answer that we do not.
+
+Be specific and honest. If we are already ahead on something, say so. Finish
+with the three highest-leverage changes for our page.
+
+Context:
+{context}"""
 
 
-def build_greeting_prompt(existing_tools_context: str) -> str:
-    """Build the prompt used for a plain greeting."""
-    return (
-        "You are Toolpika's AI Strategist. The admin greeted you. Reply in one or "
-        "two friendly sentences and point at something concrete they can ask you "
-        f"about next.\nLive tool catalogue:\n{existing_tools_context}\n"
-        "Reply in plain prose. Never output JSON or a command."
-    )
+def build_system_prompt(body: str, context: str) -> str:
+    """Combine the Ultron rules with a mode specific body and the context."""
+    return f"{ULTRON_RULES}\n\n{body.format(context=context)}"
+
+
+# --------------------------------------------------------------------------- #
+# Intent routing
+# --------------------------------------------------------------------------- #
 
 
 def _strip_fences(text: str) -> str:
@@ -182,10 +321,11 @@ def _strip_fences(text: str) -> str:
     return cleaned.strip()
 
 
-def _parse_decision(raw: str, message: str, mode: str | None) -> tuple[str, str | None, str]:
-    """Return (action, topic, conversational_reply) from a model response."""
+def _parse_json_object(raw: str) -> dict[str, Any] | None:
+    """Parse a JSON object from a model answer, tolerating fences and prose."""
     cleaned = _strip_fences(raw)
-    payload: dict[str, Any] | None = None
+    if not cleaned:
+        return None
     candidates = [cleaned]
     start, end = cleaned.find("{"), cleaned.rfind("}")
     if start >= 0 and end > start:
@@ -193,25 +333,183 @@ def _parse_decision(raw: str, message: str, mode: str | None) -> tuple[str, str 
     for candidate in candidates:
         try:
             parsed = json.loads(candidate)
-        except Exception:  # noqa: BLE001 - plain text replies are expected
+        except Exception:  # noqa: BLE001 - plain text answers are expected
             continue
         if isinstance(parsed, dict):
-            payload = parsed
+            return parsed
+    return None
+
+
+def _heuristic_intent(message: str) -> IntentDecision:
+    """Classify a message without the model. Used only as a fallback."""
+    text = (message or "").strip()
+    if not text:
+        return IntentDecision(mode=GENERAL_CHAT)
+
+    if GREETING_RE.match(text):
+        return IntentDecision(mode=GENERAL_CHAT, is_greeting=True, source="heuristic")
+
+    def _matches(patterns: tuple[str, ...]) -> bool:
+        return any(re.search(pattern, text, re.IGNORECASE) for pattern in patterns)
+
+    # A question about our own dashboard wins over a generic market read,
+    # unless the owner explicitly asks to scout the web.
+    if _matches(OWN_SITE_PATTERNS) and not _matches(RESEARCH_PATTERNS):
+        return IntentDecision(mode=SITE_AUDIT, topic=text[:200], source="heuristic")
+
+    if _matches(RESEARCH_PATTERNS) or _matches(MARKET_DEMAND_PATTERNS):
+        return IntentDecision(mode=WEB_RESEARCH, topic=text[:200], source="heuristic")
+
+    if _matches(COMPETITOR_PATTERNS):
+        return IntentDecision(mode=COMPETITOR_COMPARE, topic=text[:200], source="heuristic")
+
+    if _matches(SITE_AUDIT_PATTERNS):
+        return IntentDecision(mode=SITE_AUDIT, topic=text[:200], source="heuristic")
+
+    return IntentDecision(mode=GENERAL_CHAT, topic=text[:200], source="heuristic")
+
+
+def _route_with_model(
+    message: str,
+    history: list[dict[str, str]],
+) -> IntentDecision | None:
+    """Ask the model which mode this message belongs to."""
+    payload: list[dict[str, str]] = [{"role": "system", "content": INTENT_ROUTER_PROMPT}]
+    payload.extend(history[-4:])
+    payload.append({"role": "user", "content": message})
+
+    try:
+        raw = chat_completion(
+            payload,
+            temperature=0.0,
+            max_tokens=220,
+            purpose="ultron-router",
+        )
+    except LLMError as exc:
+        log.warning("ultron_router_failed", error=str(exc))
+        return None
+
+    parsed = _parse_json_object(raw)
+    if not parsed:
+        log.warning("ultron_router_unparsable")
+        return None
+
+    mode = str(parsed.get("mode") or "").strip().lower()
+    if mode not in INTENT_MODES:
+        log.warning("ultron_router_unknown_mode", mode=mode)
+        return None
+
+    topic = str(parsed.get("topic") or "").strip() or None
+    target = str(parsed.get("target") or "").strip() or None
+    is_greeting = bool(parsed.get("is_greeting"))
+
+    return IntentDecision(
+        mode=mode,
+        topic=topic,
+        target=target,
+        is_greeting=is_greeting,
+        source="model",
+    )
+
+
+async def _resolve_intent(
+    message: str,
+    history: list[dict[str, str]],
+    mode: str | None,
+) -> IntentDecision:
+    """Resolve the mode for one message, honouring an explicit API override."""
+    forced = FORCED_MODES.get((mode or "").strip().lower())
+    if forced:
+        return IntentDecision(
+            mode=forced,
+            topic=message[:200],
+            target=message[:200] if forced == COMPETITOR_COMPARE else None,
+            source="forced",
+        )
+
+    decision = await asyncio.to_thread(_route_with_model, message, history)
+    if decision is None:
+        decision = _heuristic_intent(message)
+    return decision
+
+
+# --------------------------------------------------------------------------- #
+# Reply hygiene
+# --------------------------------------------------------------------------- #
+
+# Customer-service scripts that must never reach the site owner.
+CUSTOMER_FACING_PHRASES: tuple[str, ...] = (
+    "i can help you find the right tool",
+    "i can help you find the perfect tool",
+    "i can help you navigate",
+    "i can help you choose",
+    "i can help you discover",
+    "i can help you pick",
+    "among our 100 options",
+    "among our tools",
+    "our 100+ tools",
+    "our 100 tools",
+    "welcome to toolpika",
+    "how can i help you find",
+    "let me find you the perfect tool",
+    "try asking me",
+    "which tool should you use",
+)
+
+MODEL_PREAMBLES: tuple[str, ...] = (
+    "as an ai language model",
+    "as an ai assistant",
+    "great question",
+    "sure! here's",
+    "sure! here is",
+    "of course! here's",
+    "of course! here is",
+)
+
+
+def _tool_count(context: str) -> int:
+    """Count the catalogue entries inside a rendered context block."""
+    match = re.search(r"Tools:\s*(\d+)\s+live", context)
+    if match:
+        return int(match.group(1))
+    return len(re.findall(r"^- .*\(slug: ", context, flags=re.MULTILINE))
+
+
+def _ultron_greeting(tool_count: int) -> str:
+    """The canonical Ultron greeting - short, specific, colleague-to-colleague."""
+    return (
+        f"Hey! {ULTRON_NAME} here - synced with all {tool_count} tools, blog posts, "
+        "and user requests. What are we working on?"
+    )
+
+
+def _strip_customer_phrasing(reply: str) -> str:
+    """Drop sentences that sound like customer service."""
+    cleaned = (reply or "").strip()
+    if not cleaned:
+        return ""
+    sentences = re.split(r"(?<=[.!?])\s+", cleaned)
+    kept = [
+        sentence
+        for sentence in sentences
+        if not any(
+            phrase in sentence.lower() for phrase in CUSTOMER_FACING_PHRASES
+        )
+    ]
+    return " ".join(kept).strip()
+
+
+def _sanitise_reply(reply: str, tool_count: int, is_greeting: bool) -> str:
+    """Make sure a model answer sounds like Ultron, not like a help desk."""
+    cleaned = _strip_customer_phrasing(reply)
+    lowered = cleaned.lower()
+    for preamble in MODEL_PREAMBLES:
+        if lowered.startswith(preamble):
+            cleaned = cleaned[len(preamble) :].strip(" :,\n")
             break
-
-    action = ""
-    topic: str | None = None
-    if payload:
-        action = str(payload.get("action") or "").strip().lower()
-        topic = str(payload.get("topic") or "").strip() or None
-
-    if mode == "research" or action == "run_research":
-        return "run_research", topic or message.strip() or None, ""
-
-    reply = cleaned
-    if not reply:
-        reply = "I can help you evaluate tool ideas, spot gaps and plan research."
-    return "chat", None, reply
+    if not cleaned:
+        return _ultron_greeting(tool_count) if is_greeting else ""
+    return cleaned
 
 
 def _clean_direct_reply(raw: str) -> str:
@@ -226,53 +524,49 @@ def _clean_direct_reply(raw: str) -> str:
     return cleaned
 
 
-def _call_model(messages: list[dict[str, str]]) -> str:
+# --------------------------------------------------------------------------- #
+# Model calls
+# --------------------------------------------------------------------------- #
+
+
+def _call_model(messages: list[dict[str, str]], max_tokens: int = 1800) -> str:
     """Send the prompt to the research LLM chain and return its text."""
     try:
         return chat_completion(
             messages,
             temperature=0.4,
-            max_tokens=1800,
-            purpose="strategist",
+            max_tokens=max_tokens,
+            purpose="ultron",
         )
     except LLMError as exc:
         raise ChatEngineError(str(exc)) from exc
 
 
-def _fallback_reply(message: str, intent: str) -> tuple[str, str | None, str]:
-    """Offline behaviour when the model is unavailable."""
-    if intent == "research":
-        return "run_research", message.strip() or None, ""
-    return (
-        "chat",
-        None,
-        "I can see the live tool catalogue in context. Ask me about a tool idea, "
-        "which category is weakest, an SEO angle or market demand, or tell me to "
-        "research trending tools.",
-    )
+def _build_history(history: list[dict[str, str]] | None) -> list[dict[str, str]]:
+    """Normalise the prior turns that are sent to the model."""
+    messages: list[dict[str, str]] = []
+    for item in (history or [])[-10:]:
+        role = "assistant" if item.get("role") == "assistant" else "user"
+        content = str(item.get("content") or "").strip()[:2000]
+        if content:
+            messages.append({"role": role, "content": content})
+    return messages
 
 
-def _count_tools(context: str) -> int:
-    """Count the catalogue entries inside a rendered context block."""
-    return len(re.findall(r"^- .*\(slug: ", context, flags=re.MULTILINE))
-
-
-async def _answer_directly(
-    history_messages: list[dict[str, str]],
-    tools_context: str,
-    intent: str,
+async def _answer(
+    system: str,
+    history: list[dict[str, str]],
+    message: str,
+    tool_count: int,
+    is_greeting: bool,
 ) -> str:
-    """Answer a greeting or strategy question without touching the web."""
-    system = (
-        build_greeting_prompt(tools_context)
-        if intent == "greeting"
-        else build_strategy_prompt(tools_context)
-    )
+    """Answer one turn from the given system prompt."""
     payload: list[dict[str, str]] = [{"role": "system", "content": system}]
-    payload.extend(history_messages)
+    payload.extend(history)
+    payload.append({"role": "user", "content": message})
 
     raw = await asyncio.to_thread(_call_model, payload)
-    reply = _clean_direct_reply(raw)
+    reply = _sanitise_reply(_clean_direct_reply(raw), tool_count, is_greeting)
     if reply:
         return reply
 
@@ -284,7 +578,146 @@ async def _answer_directly(
         }
     ]
     raw = await asyncio.to_thread(_call_model, retry)
-    return _clean_direct_reply(raw)
+    return _sanitise_reply(_clean_direct_reply(raw), tool_count, is_greeting)
+
+
+# --------------------------------------------------------------------------- #
+# Modes
+# --------------------------------------------------------------------------- #
+
+
+async def _answer_grounded(
+    decision: IntentDecision,
+    history: list[dict[str, str]],
+    mode: str,
+    message: str,
+) -> ChatResult:
+    """Answer a general chat or site audit turn from the live context."""
+    if mode == SITE_AUDIT:
+        level = "full"
+    elif decision.is_greeting:
+        level = "summary"
+    else:
+        level = "catalogue"
+
+    context = await asyncio.to_thread(get_site_context, level)
+    tool_count = _tool_count(context)
+
+    if decision.is_greeting:
+        system = build_system_prompt(GREETING_PROMPT, context)
+    elif mode == SITE_AUDIT:
+        system = build_system_prompt(SITE_AUDIT_PROMPT, context)
+    else:
+        system = build_system_prompt(GENERAL_CHAT_PROMPT, context)
+
+    try:
+        reply = await _answer(system, history, message, tool_count, decision.is_greeting)
+    except ChatEngineError as exc:
+        log.warning("ultron_model_failed", mode=mode, error=str(exc))
+        reply = ""
+
+    if not reply:
+        if decision.is_greeting:
+            reply = _ultron_greeting(tool_count)
+        elif mode == SITE_AUDIT:
+            reply = (
+                "I could not read the site context just now, so I cannot quote live "
+                "numbers. The audit queries failed - retry once the database is reachable."
+            )
+        else:
+            reply = (
+                "I could not reach the model just now. The live catalogue is still "
+                "loaded, so ask again once the provider is back."
+            )
+
+    return ChatResult(
+        reply=reply,
+        action="chat",
+        mode=mode,
+        topic=decision.topic,
+        target=decision.target,
+        context_tool_count=tool_count,
+    )
+
+
+async def _run_competitor_compare(
+    decision: IntentDecision,
+    history: list[dict[str, str]],
+    message: str,
+) -> ChatResult:
+    """Compare one of our pages against the pages that rank for the topic."""
+    topic = decision.topic or decision.target or message
+    context = await asyncio.to_thread(
+        build_competitor_context,
+        topic,
+        decision.target,
+    )
+    tool_count = _tool_count(context)
+
+    try:
+        reply = await _answer(
+            build_system_prompt(COMPETITOR_PROMPT, context),
+            history,
+            message,
+            tool_count,
+            False,
+        )
+    except ChatEngineError as exc:
+        log.warning("ultron_model_failed", mode=COMPETITOR_COMPARE, error=str(exc))
+        reply = ""
+
+    if not reply:
+        reply = (
+            "I could not finish the competitor comparison - the model did not "
+            "answer. Try again, or narrow it to one post or tool."
+        )
+
+    return ChatResult(
+        reply=reply,
+        action="competitor_compare",
+        mode=COMPETITOR_COMPARE,
+        topic=topic or None,
+        target=decision.target,
+        context_tool_count=tool_count,
+    )
+
+
+async def _run_web_research(
+    decision: IntentDecision,
+    history: list[dict[str, str]],
+    message: str,
+) -> ChatResult:
+    """Scout new tool ideas on the live web and save them to Supabase."""
+    topic = decision.topic or message
+    log.info("ultron_triggered_research", topic=topic)
+
+    result = await run_research_scout(topic)
+    saved = len(result.ideas)
+    detail = result.detail or ""
+
+    reply = (
+        f"Scouted {result.sources_count} sources and saved {saved} new "
+        f"low-competition tool idea{'s' if saved != 1 else ''} to Saved Research."
+    )
+    if detail:
+        reply = f"{reply} {detail}"
+
+    return ChatResult(
+        reply=reply,
+        action=WEB_RESEARCH,
+        mode=WEB_RESEARCH,
+        topic=result.topic or topic or None,
+        ideas=result.ideas,
+        research={
+            "sources_count": result.sources_count,
+            "queries_run": result.queries_run,
+        },
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Entry point
+# --------------------------------------------------------------------------- #
 
 
 async def handle_chat(
@@ -292,73 +725,25 @@ async def handle_chat(
     mode: str | None = None,
     history: list[dict[str, str]] | None = None,
 ) -> ChatResult:
-    """Handle one admin chat turn, optionally triggering the research pipeline."""
+    """Handle one admin chat turn with Ultron."""
     message = (message or "").strip()
     if not message:
         raise ChatEngineError("Write a message first.")
 
-    intent = classify_intent(message)
-    if mode == "research":
-        intent = "research"
+    history_messages = _build_history(history)
+    decision = await _resolve_intent(message, history_messages, mode)
 
-    tools_context = await asyncio.to_thread(get_existing_tools_context)
-    tool_count = _count_tools(tools_context)
-
-    history_messages: list[dict[str, str]] = []
-    for item in (history or [])[-10:]:
-        role = "assistant" if item.get("role") == "assistant" else "user"
-        content = str(item.get("content") or "").strip()[:2000]
-        if content:
-            history_messages.append({"role": role, "content": content})
-
-    # ---- Conversational gate: no web search, no Tavily. -------------------
-    if intent in {"greeting", "strategy"}:
-        conversation = history_messages + [{"role": "user", "content": message}]
-        try:
-            reply = await _answer_directly(conversation, tools_context, intent)
-        except ChatEngineError as exc:
-            log.warning("strategist_model_failed", intent=intent, error=str(exc))
-            _, _, reply = _fallback_reply(message, intent)
-        if not reply:
-            _, _, reply = _fallback_reply(message, intent)
-        return ChatResult(reply=reply, action="chat", context_tool_count=tool_count)
-
-    # ---- Explicit research request: the scout may run. --------------------
-    system_prompt = build_system_prompt(tools_context)
-    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
-    messages.extend(history_messages)
-    messages.append({"role": "user", "content": message})
-
-    try:
-        raw = await asyncio.to_thread(_call_model, messages)
-    except ChatEngineError as exc:
-        log.warning("strategist_model_failed", intent=intent, error=str(exc))
-        action, topic, _ = _fallback_reply(message, intent)
-    else:
-        action, topic, _ = _parse_decision(raw, message, mode)
-
-    if action != "run_research":
-        # The model did not return a research command; use the message itself.
-        action, topic = "run_research", topic or message.strip() or None
-
-    log.info("strategist_triggered_research", topic=topic, intent=intent)
-    result = await run_research_scout(topic)
-    saved = len(result.ideas)
-    detail = result.detail or ""
-    reply = (
-        f"Research complete. I scouted {result.sources_count} sources and saved "
-        f"{saved} new tool idea{'s' if saved != 1 else ''} to Saved Research."
+    log.info(
+        "ultron_routed",
+        mode=decision.mode,
+        source=decision.source,
+        greeting=decision.is_greeting,
     )
-    if detail:
-        reply = f"{reply} {detail}"
-    return ChatResult(
-        reply=reply,
-        action="run_research",
-        topic=result.topic or topic,
-        ideas=result.ideas,
-        research={
-            "sources_count": result.sources_count,
-            "queries_run": result.queries_run,
-        },
-        context_tool_count=tool_count,
-    )
+
+    if decision.mode == WEB_RESEARCH:
+        return await _run_web_research(decision, history_messages, message)
+    if decision.mode == COMPETITOR_COMPARE:
+        return await _run_competitor_compare(decision, history_messages, message)
+    if decision.mode == SITE_AUDIT:
+        return await _answer_grounded(decision, history_messages, SITE_AUDIT, message)
+    return await _answer_grounded(decision, history_messages, GENERAL_CHAT, message)

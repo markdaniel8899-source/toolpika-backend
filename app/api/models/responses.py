@@ -54,11 +54,13 @@ class ResearchResponse(BaseModel):
 
 
 class ChatResponse(BaseModel):
-    """Result of one strategist chat turn."""
+    """Result of one Ultron chat turn."""
 
     reply: str
     action: str = "chat"
+    mode: str = "general_chat"
     topic: str | None = None
+    target: str | None = None
     ideas: list[ToolIdea] = Field(default_factory=list)
     research: dict[str, Any] = Field(default_factory=dict)
     context_tool_count: int = 0

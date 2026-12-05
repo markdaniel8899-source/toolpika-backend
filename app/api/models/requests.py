@@ -27,8 +27,23 @@ class ChatMessage(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    """A strategist chat turn with optional mode override."""
+    """One Ultron chat turn.
+
+    ``mode`` is optional: when it is omitted (or ``"chat"``) Ultron routes the
+    message itself. It can be sent to force a mode, which the admin UI does
+    when it already knows what the owner asked for.
+    """
 
     message: str = Field(min_length=1, max_length=4000)
-    mode: Literal["chat", "research"] | None = None
+    mode: (
+        Literal[
+            "chat",
+            "research",
+            "general_chat",
+            "site_audit",
+            "competitor_compare",
+            "web_research",
+        ]
+        | None
+    ) = None
     history: list[ChatMessage] = Field(default_factory=list, max_length=20)

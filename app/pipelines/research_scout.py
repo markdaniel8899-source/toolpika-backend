@@ -25,12 +25,14 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
-import httpx
 import structlog
 
 from app.config import settings
 from app.services import supabase_client
 from app.services.llm import LLMError, chat_completion
+from app.services.tavily import TavilyError
+from app.services.tavily import search_tavily as _tavily_search
+from app.services.tavily import tavily_api_key
 from app.services.tool_registry import load_registry_tools, registry_slugs, registry_titles
 
 log = structlog.get_logger(__name__)
@@ -351,41 +353,13 @@ def plan_queries(topic: str, exclusions: ExclusionSet) -> tuple[str, ...]:
 
 def search_tavily(query: str) -> list[dict[str, Any]]:
     """Run one Tavily search via HTTP and return normalised results."""
-    api_key = (settings.researcher_tavily_api_key or settings.tavily_api_key or "").strip()
-    if not api_key:
+    if not tavily_api_key():
         raise ResearchScoutError("RESEARCHER_TAVILY_API_KEY is not configured.")
     try:
-        response = httpx.post(
-            settings.researcher_tavily_base_url,
-            json={
-                "api_key": api_key,
-                "query": query,
-                "search_depth": "basic",
-                "max_results": 8,
-                "include_answer": False,
-                "include_raw_content": False,
-            },
-            timeout=30.0,
-        )
-        response.raise_for_status()
-        payload = response.json()
-    except Exception as exc:  # noqa: BLE001 - keep other queries running
+        return _tavily_search(query)
+    except TavilyError as exc:
         log.warning("scout_search_failed", query=query, error=str(exc))
         return []
-
-    results: list[dict[str, Any]] = []
-    for item in payload.get("results") or []:
-        if not isinstance(item, dict):
-            continue
-        results.append(
-            {
-                "title": str(item.get("title") or "")[:200],
-                "url": str(item.get("url") or "")[:500],
-                "content": str(item.get("content") or "")[:600],
-                "query": query,
-            }
-        )
-    return results
 
 
 def collect_sources(
