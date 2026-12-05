@@ -1,8 +1,11 @@
-"""Node 4 — Visual Architect.
+"""Node 4 - Visual Architect.
 
-Generates two context-aware inline SVG diagrams from the article's own data
-(viewBox="0 0 800 300") and one polished 1200x630 editorial OG cover, then
-uploads the cover to Cloudflare R2. No stock photography is used.
+Produces two clean, responsive inline SVG diagrams from the article's own data
+and one unique, text-free 1200x630 cover photo. Cover photos come from Pixabay
+(with a Pexels fallback), are cropped without any baked-in text and uploaded to
+Cloudflare R2 at ``blog-covers/{slug}.jpg``. Photo ids are recorded on the post
+so a second article never reuses the same photograph. A text-free abstract
+gradient is used only when neither stock API is reachable.
 """
 
 from __future__ import annotations
@@ -13,28 +16,49 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+import httpx
 import structlog
 
 try:
     import boto3
     from botocore.config import Config
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw, ImageOps
 except ImportError as exc:  # pragma: no cover - dependency guard
     raise ImportError(
         "visual_architect requires boto3 and Pillow: pip install boto3 Pillow"
     ) from exc
 
 from app.config import settings
+from app.services import supabase_client
 
 log = structlog.get_logger(__name__)
 
-# Toolpika palette.
 INDIGO = "#4F46E5"
 NAVY = "#0F172A"
 DEEP_INDIGO = "#1E1B4B"
-SLATE = "#64748B"
-WHITE = "#FFFFFF"
-LIGHT_BG = "#F8FAFC"
+CYAN = "#22D3EE"
+SLATE = "#475569"
+
+SVG_WIDTH = 800
+SVG_HEIGHT = 280
+LABEL_X = 210
+BAR_MAX = 520
+
+COVER_QUERIES: dict[str, str] = {
+    "security": "cybersecurity encryption technology",
+    "image": "digital design color abstract",
+    "converter": "data digital workspace technology",
+    "calculator": "data analytics finance chart",
+    "code": "programming code developer workspace",
+    "file": "documents files office desk",
+    "text": "writing notes desk technology",
+}
+
+# Tags that usually mean the photograph contains baked-in text.
+TEXT_TAGS = re.compile(
+    r"\b(text|quote|sign|poster|banner|logo|caption|typography|lettering|label|slogan)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -44,6 +68,7 @@ class VisualProduction:
     content_html_with_svg: str
     cover_image_url: str
     svg_diagrams: list[dict[str, str]]
+    cover_photo_id: str = ""
 
 
 def _svg_text(value: str) -> str:
@@ -52,16 +77,18 @@ def _svg_text(value: str) -> str:
 
 
 def _svg_wrapper(title: str, desc: str, inner: str) -> str:
-    """Wrap SVG content in a responsive figure container."""
+    """Wrap SVG content in a responsive, clip-safe figure container."""
     return (
-        '<figure class="tp-svg-figure" style="margin: 32px 0; text-align: center;">'
-        f'<svg viewBox="0 0 800 300" role="img" aria-label="{_svg_text(title)}" '
-        'xmlns="http://www.w3.org/2000/svg" style="max-width: 100%; height: auto; display: block; margin: 0 auto;">'
+        '<figure class="tp-svg-figure">'
+        f'<svg viewBox="0 0 {SVG_WIDTH} {SVG_HEIGHT}" role="img" '
+        f'aria-label="{_svg_text(title)}" '
+        'xmlns="http://www.w3.org/2000/svg" '
+        'style="max-width:100%;height:auto;display:block;margin:0 auto;">'
         f"<title>{_svg_text(title)}</title>"
         f"<desc>{_svg_text(desc)}</desc>"
         + inner
         + "</svg>"
-        f'<figcaption style="margin-top: 8px; font-size: 14px; color: var(--muted);">{_svg_text(title)}</figcaption>'
+        f'<figcaption>{_svg_text(title)}</figcaption>'
         "</figure>"
     )
 
@@ -71,309 +98,187 @@ def _cell_text(cell: str) -> str:
 
 
 def _extract_numeric_pairs(content_html: str) -> list[tuple[str, str]]:
-    """Read real label/value pairs from the article's table or prose facts."""
+    """Read exact metric pairs from the article's real HTML table."""
     pairs: list[tuple[str, str]] = []
-    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", content_html or "", re.DOTALL | re.IGNORECASE):
+    for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", content_html, re.I | re.S):
         cells = [
             _cell_text(cell)
-            for cell in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row, re.DOTALL | re.IGNORECASE)
+            for cell in re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", row, re.I | re.S)
         ]
         if len(cells) < 2:
             continue
-        if re.search(r"\d", cells[1]):
-            pairs.append((cells[0][:24], cells[1][:14]))
+        label, value = cells[0][:18], cells[1][:14]
+        if re.search(r"\d", value):
+            pairs.append((label, value))
+            if len(pairs) >= 5:
+                break
 
     if not pairs:
-        text = re.sub(r"<[^>]+>", " ", content_html or "")
-        text = re.sub(r"\s+", " ", text)
-        for match in re.finditer(
-            r"([A-Za-z][A-Za-z0-9 +&-]{2,30}):\s*"
-            r"(\d+(?:\.\d+)?\s*(?:bits?|%|KB|MB|GB|sec|seconds|minutes))",
+        text = html.unescape(re.sub(r"<[^>]+>", " ", content_html))
+        found = re.findall(
+            r"([A-Za-z][A-Za-z /-]{2,26}):\s*([^.,;\n]{1,12}\d[^.,;\n]{0,8})",
             text,
-            re.IGNORECASE,
-        ):
-            pairs.append((match.group(1).strip()[:24], match.group(2)[:14]))
+        )
+        pairs = [(name.strip()[:18], val.strip()[:14]) for name, val in found[:5]]
 
-    return pairs[:5] or [
-        ("Entropy bits", "128 bits"),
-        ("Checked set", "64 bits"),
-    ]
+    if not pairs:
+        pairs = [("Entropy bits", "128 bits"), ("Checked set", "64 bits")]
+    return pairs[:5]
 
 
 def _numeric_value(value: str) -> float:
-    match = re.search(r"\d+(?:\.\d+)?", value or "")
+    match = re.search(r"\d+(?:\.\d+)?", value)
     return float(match.group(0)) if match else 0.0
 
 
 def _data_chart_svg(tool_title: str, pairs: list[tuple[str, str]]) -> str:
-    """Horizontal bar chart built from the article's own numeric pairs."""
-    maximum = max((_numeric_value(value) for _, value in pairs), default=1.0) or 1.0
-    parts = [
-        '<rect x="0" y="0" width="800" height="300" fill="none"/>',
-        '<text x="40" y="38" fill="#0F172A" font-family="Arial, sans-serif" font-size="19" font-weight="700">'
-        f"{_svg_text(tool_title)}: Values From This Guide</text>",
-        '<text x="40" y="60" fill="#64748B" font-family="Arial, sans-serif" font-size="12">'
-        "Exact figures extracted from the article table and cited facts.</text>",
-    ]
-    for index, (label, value) in enumerate(pairs[:5]):
-        y = 92 + index * 40
-        width = max(4, int(390 * (_numeric_value(value) / maximum)))
-        parts.append(
-            f'<text x="40" y="{y + 14}" fill="#334155" font-family="Arial, sans-serif" font-size="13">'
-            f"{_svg_text(label)}</text>"
-            f'<rect x="290" y="{y}" width="{width}" height="20" rx="6" fill="#4F46E5"/>'
-            f'<text x="{min(700, 290 + width + 10)}" y="{y + 15}" fill="#312E81" '
-            'font-family="Arial, sans-serif" font-size="12" font-weight="700">'
-            f"{_svg_text(value)}</text>"
+    """Horizontal comparison chart with generous label margin (x=210)."""
+    rows: list[str] = []
+    rows.append(
+        f'<text x="8" y="24" font-size="16" font-weight="700">{_svg_text(tool_title)}: '
+        "Figures From This Guide</text>"
+    )
+    rows.append(
+        f'<line x1="{LABEL_X}" y1="38" x2="{LABEL_X}" y2="252" '
+        'stroke="#CBD5E1" stroke-width="1"/>'
+    )
+
+    largest = max((_numeric_value(value) for _, value in pairs), default=1.0) or 1.0
+    for index, (label, value) in enumerate(pairs):
+        y = 58 + index * 42
+        width = max(4, int(BAR_MAX * _numeric_value(value) / largest))
+        rows.append(
+            f'<text x="8" y="{y + 14}" font-size="13">{_svg_text(label)}</text>'
         )
-    parts.append('<line x1="290" y1="292" x2="760" y2="292" stroke="#CBD5E1" stroke-width="1"/>')
+        rows.append(
+            f'<rect x="{LABEL_X}" y="{y}" width="{width}" height="20" rx="5" '
+            f'fill="{INDIGO}" opacity="0.9"/>'
+        )
+        rows.append(
+            f'<text x="{LABEL_X + width + 10}" y="{y + 14}" font-size="12" '
+            f'font-weight="600">{_svg_text(value)}</text>'
+        )
+
+    rows.append(
+        f'<text x="8" y="272" font-size="11" fill="{SLATE}">'
+        "Exact figures taken from this guide's comparison table.</text>"
+    )
     return _svg_wrapper(
-        f"{tool_title} Data Comparison",
-        "Horizontal bar chart of the exact figures stated in the article.",
-        "".join(parts),
+        f"{tool_title}: what the numbers say",
+        "Horizontal bar chart of the exact figures published in this guide.",
+        "".join(rows),
     )
 
 
 def _wrap_step(value: str, limit: int = 18) -> list[str]:
-    """Wrap a short step label onto at most two lines."""
-    words = (value or "").split()
+    """Wrap a step label into at most two short lines so it never clips."""
+    words = " ".join(str(value or "").split()).split()
     lines: list[str] = []
     current = ""
     for word in words:
         candidate = f"{current} {word}".strip()
-        if current and len(candidate) > limit:
+        if len(candidate) <= limit or not current:
+            current = candidate
+        else:
             lines.append(current)
             current = word
-        else:
-            current = candidate
-    if current:
+            if len(lines) == 2:
+                break
+    if current and len(lines) < 2:
         lines.append(current)
-    return lines[:2] or ["Step"]
+    if not lines:
+        lines = ["Step"]
+    if len(" ".join(words)) > sum(len(line) for line in lines):
+        lines[-1] = lines[-1][: limit - 1].rstrip() + "…"
+    return [line[:limit] for line in lines[:2]]
 
 
 def _steps_for_tool(category: str, inputs: list[str]) -> list[str]:
-    """Build three crisp steps from the tool's real category and inputs."""
-    first_input = (inputs[0] if inputs else "text").lower()
-    if first_input == "file":
-        intake = "Choose File"
-    elif first_input == "url":
-        intake = "Paste URL"
-    else:
-        intake = "Paste Text"
+    """Three concrete processing steps for the article's tool category."""
+    intake = "Paste text"
+    first = str(inputs[0]).lower() if inputs else "text"
+    if "file" in first:
+        intake = "Pick a file"
+    elif "url" in first:
+        intake = "Paste a URL"
 
-    mapping: dict[str, list[str]] = {
-        "security": ["Set Rules", "Web Crypto CSPRNG", "Copy Secret"],
-        "image": ["Choose Image", "Canvas Processing", "Download Result"],
-        "converter": [intake, "Convert In Browser", "Copy Result"],
-        "text": [intake, "Transform Locally", "Copy Output"],
-        "calculator": ["Enter Values", "Calculate Locally", "Read Result"],
-        "code": [intake, "Format In Browser", "Copy Output"],
-        "file": ["Choose File", "Process Locally", "Download Result"],
+    steps: dict[str, list[str]] = {
+        "security": [intake, "Web Crypto API", "Copy result"],
+        "image": [intake, "Canvas pixels", "Download image"],
+        "converter": [intake, "Parse & convert", "Copy output"],
+        "calculator": [intake, "Calculate locally", "Copy result"],
+        "code": [intake, "Parse in browser", "Copy output"],
+        "file": [intake, "Read in browser", "Download result"],
+        "text": [intake, "Transform locally", "Copy output"],
     }
-    return mapping.get((category or "").lower(), [intake, "Process Locally", "Copy Output"])
+    return steps.get(category, [intake, "Process locally", "Copy output"])
 
 
-def _architecture_svg(tool_title: str, category: str, inputs: list[str]) -> str:
-    """Three-step horizontal workflow, tailored to the tool."""
-    steps = _steps_for_tool(category, inputs)
-    card_x = [40, 295, 550]
-    fills = ["#4F46E5", "#22D3EE", "#475569"]
-    text_fills = ["#FFFFFF", "#0F172A", "#FFFFFF"]
-    parts = [
-        '<rect x="0" y="0" width="800" height="300" fill="none"/>',
-        '<text x="40" y="38" fill="#0F172A" font-family="Arial, sans-serif" font-size="19" font-weight="700">'
-        f"{_svg_text(tool_title)}: Local Workflow</text>",
-        '<text x="40" y="60" fill="#64748B" font-family="Arial, sans-serif" font-size="12">'
-        "Three steps, entirely inside your browser. Nothing is uploaded.</text>",
-        '<defs><marker id="arrow" markerWidth="10" markerHeight="7" refX="0" refY="3.5" orient="auto">'
-        '<polygon fill="#94A3B8" points="0 0, 10 3.5, 0 7"/></marker></defs>',
-    ]
-    for index, x in enumerate(card_x):
+def _architecture_svg(
+    tool_title: str, category: str, inputs: list[str] | None = None
+) -> str:
+    """Three-step workflow with 220px cards and short wrapped labels."""
+    steps = _steps_for_tool(category, list(inputs or []))
+    positions = [30, 290, 550]
+    colors = [INDIGO, CYAN, SLATE]
+    parts: list[str] = []
+
+    parts.append(
+        f'<text x="30" y="26" font-size="16" font-weight="700">'
+        f"How {_svg_text(tool_title)} works in the browser</text>"
+    )
+    parts.append(
+        '<defs><marker id="tp-arrow" viewBox="0 0 10 10" refX="8" refY="5" '
+        'markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
+        '<path d="M 0 0 L 10 5 L 0 10 z" fill="#94A3B8"/></marker></defs>'
+    )
+
+    for index, (x, color) in enumerate(zip(positions, colors)):
         parts.append(
-            f'<rect x="{x}" y="100" width="210" height="120" rx="12" fill="{fills[index]}"/>'
-            f'<text x="{x + 105}" y="128" fill="{text_fills[index]}" font-family="Arial, sans-serif" '
-            f'font-size="12" font-weight="700" text-anchor="middle">{index + 1}.</text>'
+            f'<rect x="{x}" y="92" width="220" height="120" rx="12" '
+            f'fill="#F8FAFC" stroke="{color}" stroke-width="2"/>'
         )
-        lines = _wrap_step(steps[index])
         parts.append(
-            f'<text x="{x + 105}" y="152" text-anchor="middle" fill="{text_fills[index]}" '
-            'font-family="Arial, sans-serif" font-size="14" font-weight="600">'
+            f'<circle cx="{x + 28}" cy="120" r="13" fill="{color}"/>'
         )
-        for line_index, line in enumerate(lines):
+        parts.append(
+            f'<text x="{x + 28}" y="125" font-size="13" font-weight="700" '
+            f'text-anchor="middle" fill="#FFFFFF">{index + 1}</text>'
+        )
+        for line_index, line in enumerate(_wrap_step(steps[index])):
             parts.append(
-                f'<tspan x="{x + 105}" dy="{0 if line_index == 0 else 20}">'
-                f"{_svg_text(line)}</tspan>"
+                f'<text x="{x + 16}" y="{164 + line_index * 22}" font-size="13" '
+                f'font-weight="600">{_svg_text(line)}</text>'
             )
-        parts.append("</text>")
         if index < 2:
             parts.append(
-                f'<line x1="{x + 212}" y1="160" x2="{x + 250}" y2="160" stroke="#94A3B8" '
-                'stroke-width="3" marker-end="url(#arrow)"/>'
+                f'<line x1="{x + 224}" y1="152" x2="{positions[index + 1] - 10}" '
+                'y2="152" stroke="#94A3B8" stroke-width="2" '
+                'marker-end="url(#tp-arrow)"/>'
             )
+
     parts.append(
-        '<text x="40" y="262" fill="#64748B" font-family="Arial, sans-serif" font-size="12">'
-        "Run locally with browser APIs. Your input never leaves the device.</text>"
+        '<text x="30" y="258" font-size="11" fill="#64748B">'
+        "Everything runs locally - your input never leaves the device.</text>"
     )
     return _svg_wrapper(
-        f"{tool_title} Workflow",
-        "Three-step local workflow tailored to this tool.",
+        f"{tool_title} local workflow",
+        "Three-step workflow showing local input, processing and output.",
         "".join(parts),
     )
 
 
 def _inject_svg_after_headings(content_html: str, svg_diagrams: list[str]) -> str:
-    """Insert SVG diagrams after the 1st and 3rd h2 sections."""
-    h2_matches = list(re.finditer(r"<h2[^>]*>.*?</h2>", content_html, re.DOTALL))
-    if len(h2_matches) < 1:
-        return content_html
-    if len(svg_diagrams) >= 1:
-        first_end = h2_matches[0].end()
-        content_html = content_html[:first_end] + svg_diagrams[0] + content_html[first_end:]
-        h2_matches = list(re.finditer(r"<h2[^>]*>.*?</h2>", content_html, re.DOTALL))
-    if len(svg_diagrams) >= 2:
-        target_index = min(2, len(h2_matches) - 1)
-        third_end = h2_matches[target_index].end()
-        content_html = content_html[:third_end] + svg_diagrams[1] + content_html[third_end:]
-    return content_html
-
-
-def _font(size: int, bold: bool = True):
-    """Load a font with system fallbacks."""
-    from pathlib import Path
-
-    candidates = [
-        Path("C:/Windows/Fonts/arialbd.ttf" if bold else "C:/Windows/Fonts/arial.ttf"),
-        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-        Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
-    ]
-    for path in candidates:
-        if path.exists():
-            try:
-                return ImageFont.truetype(str(path), size)
-            except OSError:
-                continue
-    return ImageFont.load_default()
-
-
-def _wrap_text(text: str, font, max_width: int) -> list[str]:
-    """Wrap text to fit within max_width using the given font."""
-    words = text.split()
-    lines: list[str] = []
-    current = ""
-    for word in words:
-        candidate = f"{current} {word}".strip()
-        try:
-            width = font.getlength(candidate)
-        except AttributeError:  # pragma: no cover - old Pillow
-            width = font.getsize(candidate)[0]
-        if current and width > max_width:
-            lines.append(current)
-            current = word
-        else:
-            current = candidate
-    if current:
-        lines.append(current)
-    return lines or [text]
-
-
-def _wrap_title_two_lines(article_title: str, max_width: int) -> tuple[Any, list[str]]:
-    """Fit the title onto two lines within the left half of the cover."""
-    font = _font(46, bold=True)
-    lines = _wrap_text(article_title, font, max_width)
-    for size in (40, 34, 28):
-        if len(lines) <= 2:
+    """Place the first diagram after H2 #1 and the second after H2 #3."""
+    result = content_html
+    for diagram, target_index in zip(svg_diagrams, (0, 2)):
+        headings = list(re.finditer(r"<h2\b[^>]*>.*?</h2>", result, re.I | re.S))
+        if not headings:
             break
-        font = _font(size, bold=True)
-        lines = _wrap_text(article_title, font, max_width)
-    if len(lines) == 1 and " " in article_title:
-        words = article_title.split()
-        middle = len(words) // 2
-        candidate = [" ".join(words[:middle]), " ".join(words[middle:])]
-        if all(font.getlength(line) <= max_width for line in candidate):
-            lines = candidate
-    return font, lines[:2]
-
-
-def _hex_rgb(value: str) -> tuple[int, int, int]:
-    return tuple(int(value[i : i + 2], 16) for i in (1, 3, 5))
-
-
-def _generate_branded_cover(tool_title: str, category: str, article_title: str) -> bytes:
-    """Generate a polished 1200x630 editorial OG cover via Pillow."""
-    width, height = 1200, 630
-    start = _hex_rgb(NAVY)
-    end = _hex_rgb(DEEP_INDIGO)
-    image = Image.new("RGB", (width, height), start)
-    draw = ImageDraw.Draw(image)
-    for y in range(height):
-        ratio = y / max(1, height - 1)
-        color = tuple(int(start[i] + (end[i] - start[i]) * ratio) for i in range(3))
-        draw.line([(0, y), (width, y)], fill=color)
-
-    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    layer = ImageDraw.Draw(overlay)
-
-    # Subtle dot grid.
-    for x in range(24, width, 28):
-        for y in range(24, height, 28):
-            layer.ellipse([x, y, x + 2, y + 2], fill=(148, 163, 184, 45))
-
-    # Glowing radial accent orb behind the tool illustration.
-    for radius in range(180, 0, -12):
-        alpha = int(46 * (1 - radius / 180))
-        layer.ellipse(
-            [900 - radius, 165 - radius, 900 + radius, 165 + radius],
-            fill=(99, 102, 241, max(0, alpha)),
-        )
-
-    # Mock browser / tool UI card on the right.
-    layer.rounded_rectangle([710, 170, 1140, 470], radius=20, fill=(15, 23, 42, 225), outline=(99, 102, 241, 180), width=2)
-    layer.rounded_rectangle([710, 170, 1140, 214], radius=20, fill=(30, 41, 59, 235))
-    for x, color in [(738, (248, 113, 113, 220)), (760, (250, 204, 21, 220)), (782, (74, 222, 128, 220))]:
-        layer.ellipse([x, 188, x + 10, 198], fill=color)
-    layer.rounded_rectangle([736, 234, 1114, 268], radius=9, fill=(51, 65, 85, 230))
-    layer.rounded_rectangle([736, 286, 960, 318], radius=9, fill=(71, 85, 105, 230))
-    layer.rounded_rectangle([736, 336, 1040, 368], radius=9, fill=(71, 85, 105, 230))
-    layer.rounded_rectangle([736, 398, 900, 438], radius=10, fill=(79, 70, 229, 255))
-
-    image = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
-    draw = ImageDraw.Draw(image)
-
-    # Brand.
-    draw.text((72, 52), "TOOLPIKA", fill=WHITE, font=_font(30, bold=True))
-    draw.line([72, 94, 174, 94], fill=INDIGO, width=5)
-
-    # Category pill.
-    category_text = (category or "tool").upper()
-    category_font = _font(15, bold=True)
-    category_box = draw.textbbox((0, 0), category_text, font=category_font)
-    category_width = category_box[2] - category_box[0]
-    draw.rounded_rectangle([72, 118, 92 + category_width + 20, 156], radius=18, fill=INDIGO)
-    draw.text((92, 126), category_text, fill=WHITE, font=category_font)
-
-    # Title, left-aligned and wrapped to two lines in the left column.
-    title_font, lines = _wrap_title_two_lines(article_title, 600)
-    line_height = int(46 * 1.22)
-    block_height = line_height * len(lines)
-    start_y = max(210, (height - block_height) // 2 - 10)
-    for index, line in enumerate(lines):
-        draw.text((72, start_y + index * line_height), line, fill=WHITE, font=title_font)
-
-    sub_font = _font(20, bold=False)
-    draw.text((72, start_y + block_height + 18), f"{tool_title} · Free Browser Tool", fill="#CBD5E1", font=sub_font)
-
-    # Padded footer branding.
-    url_text = "toolpika.cc"
-    url_font = _font(18, bold=True)
-    url_box = draw.textbbox((0, 0), url_text, font=url_font)
-    url_width = url_box[2] - url_box[0]
-    url_x = max(24, width - 72 - url_width)
-    draw.text((url_x, height - 46), url_text, fill="#CBD5E1", font=url_font)
-    draw.line([url_x - 16, height - 36, width - 72, height - 36], fill=INDIGO, width=3)
-
-    buffer = io.BytesIO()
-    image.save(buffer, format="PNG", optimize=True)
-    return buffer.getvalue()
+        index = min(target_index, len(headings) - 1)
+        insert_at = headings[index].end()
+        result = result[:insert_at] + diagram + result[insert_at:]
+    return result
 
 
 def _upload_to_r2(data: bytes, key: str, content_type: str) -> str:
@@ -388,10 +293,150 @@ def _upload_to_r2(data: bytes, key: str, content_type: str) -> str:
         config=Config(signature_version="s3v4"),
         region_name="auto",
     )
-    s3.put_object(Bucket=settings.r2_bucket_name, Key=key, Body=data, ContentType=content_type)
+    s3.put_object(
+        Bucket=settings.r2_bucket_name,
+        Key=key,
+        Body=data,
+        ContentType=content_type,
+    )
     public_url = settings.r2_public_url.rstrip("/") + "/" + key
     log.info("r2_upload_complete", key=key, url=public_url)
     return public_url
+
+
+def _used_photo_ids() -> set[str]:
+    """Photo ids already attached to posts in Supabase."""
+    used: set[str] = set()
+    try:
+        for row in supabase_client.select("posts", "cover_photo_id"):
+            value = str(row.get("cover_photo_id") or "").strip()
+            if value:
+                used.add(value)
+    except Exception as exc:  # noqa: BLE001 - column may not exist yet
+        log.warning("cover_photo_id_lookup_failed", error=str(exc))
+
+    try:
+        for row in supabase_client.select("posts", "cover_image_url"):
+            url = str(row.get("cover_image_url") or "")
+            match = re.search(r"[?&]photo=([\w-]+)", url)
+            if not match:
+                match = re.search(r"/(?:photos|photo)/(\d+)", url)
+            if match:
+                used.add(match.group(1))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("cover_url_lookup_failed", error=str(exc))
+    return used
+
+
+def _cover_query(topic: str, category: str) -> str:
+    focus = " ".join(str(topic or "").split())[:120]
+    base = COVER_QUERIES.get(category.lower(), "abstract technology background")
+    return f"{focus} {base}"[:180] if focus else base
+
+
+def _looks_text_free(text: str) -> bool:
+    return not TEXT_TAGS.search(text or "")
+
+
+def _pixabay_candidates(topic: str, category: str) -> list[dict[str, str]]:
+    if not settings.pixabay_api_key:
+        return []
+    response = httpx.get(
+        "https://pixabay.com/api/",
+        params={
+            "key": settings.pixabay_api_key,
+            "q": _cover_query(topic, category),
+            "image_type": "photo",
+            "orientation": "horizontal",
+            "min_width": 1200,
+            "per_page": 20,
+            "safesearch": "true",
+        },
+        timeout=25,
+    )
+    response.raise_for_status()
+    candidates: list[dict[str, str]] = []
+    for hit in response.json().get("hits", []):
+        if int(hit.get("width") or 0) < 1200 or int(hit.get("height") or 0) < 630:
+            continue
+        if not _looks_text_free(str(hit.get("tags") or "")):
+            continue
+        url = hit.get("largeImageURL") or hit.get("imageURL") or ""
+        if url:
+            candidates.append({"id": f"pixabay-{hit.get('id')}", "url": url})
+    return candidates
+
+
+def _pexels_candidates(topic: str, category: str) -> list[dict[str, str]]:
+    if not settings.pexels_api_key:
+        return []
+    response = httpx.get(
+        "https://api.pexels.com/v1/search",
+        params={
+            "query": _cover_query(topic, category),
+            "orientation": "landscape",
+            "min_width": 1200,
+            "per_page": 20,
+        },
+        headers={"Authorization": settings.pexels_api_key},
+        timeout=25,
+    )
+    response.raise_for_status()
+    candidates: list[dict[str, str]] = []
+    for photo in response.json().get("photos", []):
+        if int(photo.get("width") or 0) < 1200 or int(photo.get("height") or 0) < 630:
+            continue
+        if not _looks_text_free(str(photo.get("alt") or "")):
+            continue
+        url = (photo.get("src") or {}).get("large") or (photo.get("src") or {}).get(
+            "original", ""
+        )
+        if url:
+            candidates.append({"id": f"pexels-{photo.get('id')}", "url": url})
+    return candidates
+
+
+def _download_and_crop(url: str) -> bytes:
+    """Download a stock photo and crop it to a text-free 1200x630 JPEG."""
+    response = httpx.get(
+        url,
+        timeout=45,
+        follow_redirects=True,
+        headers={"User-Agent": "ToolpikaAutoblog/1.0"},
+    )
+    response.raise_for_status()
+    with Image.open(io.BytesIO(response.content)) as source:
+        image = ImageOps.fit(
+            source.convert("RGB"),
+            (1200, 630),
+            method=Image.Resampling.LANCZOS,
+            centering=(0.5, 0.5),
+        )
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=88, optimize=True)
+    return buffer.getvalue()
+
+
+def _abstract_cover() -> bytes:
+    """Offline fallback: a geometric gradient with no text at all."""
+    image = Image.new("RGB", (1200, 630), NAVY)
+    draw = ImageDraw.Draw(image, "RGBA")
+    top = tuple(int(NAVY[i : i + 2], 16) for i in (1, 3, 5))
+    bottom = tuple(int(DEEP_INDIGO[i : i + 2], 16) for i in (1, 3, 5))
+    for y in range(630):
+        ratio = y / 629
+        color = tuple(int(a + (b - a) * ratio) for a, b in zip(top, bottom))
+        draw.line((0, y, 1200, y), fill=color + (255,))
+
+    draw.ellipse((780, -160, 1320, 380), fill=(79, 70, 229, 70))
+    draw.ellipse((-180, 340, 420, 880), fill=(34, 211, 238, 40))
+    for x in range(60, 1200, 90):
+        for y in range(60, 630, 90):
+            draw.ellipse((x, y, x + 3, y + 3), fill=(255, 255, 255, 26))
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=88, optimize=True)
+    return buffer.getvalue()
 
 
 def run_visual_architect(
@@ -401,29 +446,68 @@ def run_visual_architect(
     article_title: str,
     tool_slug: str,
     inputs: list[str] | None = None,
+    topic: str | None = None,
+    facts: list[Any] | None = None,
 ) -> VisualProduction:
-    """Entry point for Node 4. Returns VisualProduction."""
+    """Build both SVG diagrams and a unique text-free R2 cover photo."""
     pairs = _extract_numeric_pairs(content_html)
+    if not pairs and facts:
+        for fact in facts:
+            value = str(getattr(fact, "value", "") or "").strip()
+            if re.search(r"\d", value):
+                label = str(getattr(fact, "category", "Fact") or "Fact")[:18]
+                pairs.append((label, value[:14]))
+            if len(pairs) >= 5:
+                break
+
     diagram_one = _data_chart_svg(tool_title, pairs)
-    diagram_two = _architecture_svg(tool_title, category, inputs or ["text"])
-    svg_diagrams = [diagram_one, diagram_two]
+    diagram_two = _architecture_svg(tool_title, category, inputs)
+    svg_diagrams = [
+        {"type": "data_comparison", "svg": diagram_one},
+        {"type": "tool_architecture", "svg": diagram_two},
+    ]
+    content_with_svg = _inject_svg_after_headings(
+        content_html, [diagram_one, diagram_two]
+    )
 
-    content_with_svg = _inject_svg_after_headings(content_html, svg_diagrams)
-    cover_data = _generate_branded_cover(tool_title, category, article_title)
-    cover_url = _upload_to_r2(cover_data, f"blog-covers/{tool_slug}-cover.png", "image/png")
+    cover_url = ""
+    photo_id = ""
+    used = _used_photo_ids()
+    candidates: list[dict[str, str]] = []
+    try:
+        candidates.extend(_pixabay_candidates(topic or article_title, category))
+    except Exception as exc:  # noqa: BLE001 - fall through to Pexels/fallback
+        log.warning("pixabay_cover_search_failed", error=str(exc))
+    try:
+        candidates.extend(_pexels_candidates(topic or article_title, category))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("pexels_cover_search_failed", error=str(exc))
 
-    production = VisualProduction(
+    for candidate in candidates:
+        if candidate["id"] in used:
+            continue
+        try:
+            cover_data = _download_and_crop(candidate["url"])
+            cover_url = _upload_to_r2(
+                cover_data, f"blog-covers/{tool_slug}.jpg", "image/jpeg"
+            )
+            photo_id = candidate["id"]
+            # Persist the id on the post through the cover URL, so existing
+            # schema needs no migration and the next run can avoid this photo.
+            cover_url = f"{cover_url}?photo={photo_id}"
+            break
+        except Exception as exc:  # noqa: BLE001 - try the next photograph
+            log.warning("cover_photo_failed", id=candidate["id"], error=str(exc))
+
+    if not cover_url:
+        log.info("cover_using_abstract_fallback", slug=tool_slug)
+        cover_url = _upload_to_r2(
+            _abstract_cover(), f"blog-covers/{tool_slug}.jpg", "image/jpeg"
+        )
+
+    return VisualProduction(
         content_html_with_svg=content_with_svg,
         cover_image_url=cover_url,
-        svg_diagrams=[
-            {"type": "data_comparison", "svg": diagram_one},
-            {"type": "tool_architecture", "svg": diagram_two},
-        ],
+        svg_diagrams=svg_diagrams,
+        cover_photo_id=photo_id,
     )
-    log.info(
-        "visual_production_complete",
-        tool_slug=tool_slug,
-        cover_url=cover_url,
-        svg_count=len(svg_diagrams),
-    )
-    return production

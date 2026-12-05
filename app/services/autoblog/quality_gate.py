@@ -6,6 +6,7 @@ targeted Auto-Repair LLM pass to fix exact failing checks.
 
 from __future__ import annotations
 
+import html
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -41,8 +42,51 @@ def _quick_answer_words(quick_answer: str) -> int:
     return len((quick_answer or "").split())
 
 
-def _count_svg(html: str) -> int:
-    return len(re.findall(r"<svg\b", html or "", re.IGNORECASE))
+LATEX_DOLLAR_RE = re.compile(r"\$+([^$\n]{1,200}?)\$+")
+
+
+def _strip_raw_latex(value: str) -> tuple[str, int]:
+    """Convert unrendered $...$ math into readable semantic HTML."""
+
+    def replace(match: re.Match[str]) -> str:
+        inner = html.escape(match.group(1).strip())
+        inner = re.sub(r"\^\{(\d+)\}", r"<sup>\1</sup>", inner)
+        inner = re.sub(r"\^(\d+)", r"<sup>\1</sup>", inner)
+        inner = inner.replace("\\times", "&times;").replace("\\approx", "&approx;")
+        inner = inner.replace("\\log", "log").replace("\\frac", "")
+        inner = re.sub(r"[\\{}]", "", inner)
+        return f"<code>{inner}</code>" if inner else ""
+
+    cleaned, count = LATEX_DOLLAR_RE.subn(replace, value or "")
+    # A single unmatched dollar sign is still noise.
+    before = cleaned
+    cleaned = re.sub(r"\$(?!\d)", "", cleaned)
+    count += len(before) - len(cleaned)
+    return cleaned, count
+
+
+SVG_FIGURE_RE = re.compile(r'<figure class="tp-svg-figure".*?</figure>', re.S | re.I)
+
+
+def _preserve_figures(original: str, repaired: str) -> str:
+    """Keep the Node 4 diagrams when an LLM repair rewrites the article body."""
+    figures = SVG_FIGURE_RE.findall(original or "")
+    if not figures:
+        return repaired or ""
+    result = SVG_FIGURE_RE.sub("", repaired or "")
+    for index, figure in enumerate(figures):
+        target = 0 if index == 0 else 2
+        headings = list(re.finditer(r"<h2\b[^>]*>.*?</h2>", result, re.I | re.S))
+        if not headings:
+            result += figure
+            continue
+        at = headings[min(target, len(headings) - 1)].end()
+        result = result[:at] + figure + result[at:]
+    return result
+
+
+def _count_svg(markup: str) -> int:
+    return len(re.findall(r"<svg\b", markup or "", re.IGNORECASE))
 
 
 def _count_tables(html: str) -> int:
@@ -100,6 +144,13 @@ def run_quality_gate(
     """Score the article 0-100. Returns GateResult with failures."""
     failures: list[str] = []
     warnings: list[str] = []
+
+    # Raw LaTeX dollars are never rendered by the frontend. Clean them before
+    # scoring so the stored article never leaks "$E = L \times ...$" to readers.
+    cleaned_html, latex_count = _strip_raw_latex(article.content_html)
+    if latex_count:
+        article.content_html = cleaned_html
+        warnings.append(f"Removed {latex_count} unrendered LaTeX dollar block(s)")
 
     # H01: Word count 900-1500.
     wc = _word_count(article.content_html)
@@ -284,9 +335,14 @@ Never use a generic Guide-only title."""
             seo_title=data.get("seo_title", article.seo_title),
             seo_description=data.get("seo_description", article.seo_description),
             quick_answer=data.get("quick_answer", article.quick_answer),
-            content_html=data.get("content_html", article.content_html),
+            content_html=_preserve_figures(
+                article.content_html, data.get("content_html", article.content_html)
+            ),
             faq_json=data.get("faq_json", article.faq_json),
             sources_json=data.get("sources_json", article.sources_json),
+            category=getattr(article, "category", ""),
+            cover_image_url=getattr(article, "cover_image_url", ""),
+            cover_photo_id=getattr(article, "cover_photo_id", ""),
             provider_used=f"{article.provider_used} -> {provider} (repaired)",
             model_used=model,
         )

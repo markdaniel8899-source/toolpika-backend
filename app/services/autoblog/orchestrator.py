@@ -78,6 +78,7 @@ async def run_pipeline(dry_run: bool = False) -> PipelineResult:
     # ── Node 3: Writer ───────────────────────────────────────────────
     log.info("pipeline_node_3", node="writer")
     article = generate_article(research)
+    article.category = tool_profile.category
 
     # ── Node 4: Visual Architect ─────────────────────────────────────
     log.info("pipeline_node_4", node="visual_architect")
@@ -88,9 +89,12 @@ async def run_pipeline(dry_run: bool = False) -> PipelineResult:
         article_title=article.title,
         tool_slug=tool_profile.slug,
         inputs=tool_profile.inputs,
+        topic=tool_profile.description,
+        facts=research.facts,
     )
     article.content_html = visuals.content_html_with_svg
     article.cover_image_url = visuals.cover_image_url
+    article.cover_photo_id = visuals.cover_photo_id
 
     # ── Node 5: Quality Gate ─────────────────────────────────────────
     log.info("pipeline_node_5", node="quality_gate")

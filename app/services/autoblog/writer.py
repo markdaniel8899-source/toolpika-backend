@@ -57,6 +57,7 @@ class ArticleDraft:
     model_used: str
     category: str = ""
     cover_image_url: str = ""
+    cover_photo_id: str = ""
 
 
 def _extract_json_from_response(text: str) -> dict[str, Any]:
@@ -249,8 +250,13 @@ STRICT ANTI-SLOP RULES (NON-NEGOTIABLE):
 7. No "as an AI", "I tried", "in my experience", or fake personal claims.
 8. No clickbait, no invented statistics, no fake experts.
 9. Content must be specific to the tool - not generic filler.
+10. ABSOLUTELY NO RAW LATEX DOLLAR MATH. Never write $...$, $$...$$, or backslash commands such as \\times, \\log, \\approx, ^{11}. The frontend does not render LaTeX and dollar signs leak as literal characters. Use semantic HTML instead:
+    - <code>E = L × log₂(R)</code> for inline formulas
+    - 10<sup>11</sup> for powers
+    - &times; and &approx; for multiplication and approximation
+    - Plain words and numbers everywhere else. A stray "$" anywhere in the JSON is a failure.
 
-HTML TAGS ALLOWED: h2, h3, p, ul, ol, li, strong, em, a, blockquote, div (class="worked-example" only), table, thead, tbody, tr, th, td, caption, code, pre.
+HTML TAGS ALLOWED: h2, h3, p, ul, ol, li, strong, em, a, blockquote, div (class="worked-example" only), table, thead, tbody, tr, th, td, caption, code, pre, sup, sub.
 No h1, no img, no figure, no svg in the writer (visuals added by Node 4).
 All <th> must have scope="col" or scope="row".
 Tables wrapped in <div style="overflow-x-auto"> for responsive containers.

@@ -110,6 +110,10 @@ class Settings(BaseSettings):
     cron_research_enabled: bool = True
     cron_research_schedule: str = "0 3 * * *"
 
+    # Cover photography (text-free stock images; Pexels is an optional fallback)
+    pixabay_api_key: str = ""
+    pexels_api_key: str = ""
+
     # Cloudflare R2 (S3-compatible)
     r2_account_id: str = ""
     r2_endpoint_url: str = ""

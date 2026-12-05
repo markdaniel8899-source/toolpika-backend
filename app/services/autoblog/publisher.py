@@ -7,7 +7,9 @@ revalidation endpoint so Next.js revalidates blog routes immediately.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -17,6 +19,21 @@ from app.config import settings
 from app.services import supabase_client
 
 log = structlog.get_logger(__name__)
+
+REGISTRY_PATH = Path(__file__).resolve().parents[3] / "data" / "tools_registry.json"
+
+
+def _category_for_tool(tool_slug: str) -> str:
+    """Look up the tool's category in tools_registry.json - never leave it blank."""
+    try:
+        tools = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 - fall back to an empty category
+        log.warning("registry_category_lookup_failed", error=str(exc))
+        return ""
+    for tool in tools:
+        if tool.get("slug") == tool_slug or tool.get("id") == tool_slug:
+            return str(tool.get("category") or "")
+    return ""
 
 
 @dataclass
@@ -33,6 +50,9 @@ class PublishResult:
 
 def _build_payload(article: Any, tool_slug: str, score: int) -> dict[str, Any]:
     """Build the Supabase posts row from the article draft."""
+    category = str(getattr(article, "category", "") or "").strip() or _category_for_tool(
+        tool_slug
+    )
     return {
         "slug": article.slug,
         "title": article.title,
@@ -46,7 +66,7 @@ def _build_payload(article: Any, tool_slug: str, score: int) -> dict[str, Any]:
             __import__("datetime").timezone.utc
         ).isoformat(),
         "tool_slug": tool_slug,
-        "category": getattr(article, "category", "") or "",
+        "category": category,
         "cover_image_url": getattr(article, "cover_image_url", "") or "",
         "quick_answer": article.quick_answer or "",
         "reading_time_mins": max(1, round(_word_count(article.content_html) / 200)),
