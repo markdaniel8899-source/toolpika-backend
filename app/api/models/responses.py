@@ -64,6 +64,7 @@ class ChatResponse(BaseModel):
     ideas: list[ToolIdea] = Field(default_factory=list)
     research: dict[str, Any] = Field(default_factory=dict)
     context_tool_count: int = 0
+    pending_action: dict[str, str] = Field(default_factory=dict)
 
     model_config = {"extra": "ignore"}
 

@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
-from app.api.models.requests import ChatRequest, IdeaStatusUpdate
+from app.api.models.requests import ChatRequest, IdeaDelete, IdeaStatusUpdate
 from app.api.models.responses import ChatResponse, ToolIdea, as_idea
 from app.config import settings
 from app.pipelines.chat_engine import ChatEngineError, handle_chat
@@ -52,6 +52,7 @@ async def chat(payload: ChatRequest) -> ChatResponse:
         ideas=result.ideas,
         research=result.research,
         context_tool_count=result.context_tool_count,
+        pending_action=result.pending_action,
     )
 
 
@@ -78,3 +79,28 @@ async def update_idea(idea_id: str, payload: IdeaStatusUpdate) -> dict[str, Any]
     if not updated:
         raise HTTPException(status_code=404, detail="Idea not found.")
     return as_idea(updated[0])
+
+
+@router.delete("/ideas", response_model=list[ToolIdea])
+async def delete_ideas(payload: IdeaDelete) -> list[dict[str, Any]]:
+    """Permanently remove ideas from the inbox, newest first."""
+    try:
+        deleted = supabase_client.delete_in("tool_ideas", "id", payload.ids)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"Could not delete ideas: {exc}") from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="No ideas were removed.")
+    deleted.sort(key=lambda row: str(row.get("created_at") or ""), reverse=True)
+    return [as_idea(row) for row in deleted]
+
+
+@router.delete("/ideas/{idea_id}")
+async def delete_idea(idea_id: str) -> dict[str, Any]:
+    """Permanently remove one idea from the inbox."""
+    try:
+        deleted = supabase_client.delete("tool_ideas", {"id": idea_id})
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"Could not delete idea: {exc}") from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Idea not found.")
+    return {"ok": True, "id": idea_id}

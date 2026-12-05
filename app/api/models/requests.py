@@ -19,6 +19,12 @@ class IdeaStatusUpdate(BaseModel):
     status: Literal["new", "reviewed", "rejected", "building"]
 
 
+class IdeaDelete(BaseModel):
+    """One or more scouted ideas to remove from the inbox."""
+
+    ids: list[str] = Field(min_length=1, max_length=15)
+
+
 class ChatMessage(BaseModel):
     """One prior turn sent by the admin UI for conversational context."""
 

@@ -100,6 +100,40 @@ def select_in(
         raise
 
 
+def delete(table: str, filters: dict[str, Any]) -> list[dict[str, Any]]:
+    """Delete rows matching equality filters and return the deleted rows."""
+    try:
+        query = get_client().table(table).delete()
+        for key, value in filters.items():
+            query = query.eq(key, value)
+        response = query.execute()
+        return list(response.data or [])
+    except Exception as exc:
+        log.error("supabase_delete_failed", table=table, error=str(exc))
+        raise
+
+
+def delete_in(
+    table: str, column: str, values: list[Any]
+) -> list[dict[str, Any]]:
+    """Delete every row whose column matches any of the given values."""
+    if not values:
+        return []
+    try:
+        response = (
+            get_client().table(table).delete().in_(column, values).execute()
+        )
+        return list(response.data or [])
+    except Exception as exc:
+        log.error(
+            "supabase_delete_in_failed",
+            table=table,
+            column=column,
+            error=str(exc),
+        )
+        raise
+
+
 def select_where(
     table: str, columns: str = "*", **filters: Any
 ) -> list[dict[str, Any]]:

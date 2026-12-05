@@ -35,6 +35,7 @@ from typing import Any
 import structlog
 
 from app.pipelines.research_scout import run_research_scout
+from app.services import supabase_client
 from app.services.competitor_research import build_competitor_context
 from app.services.context_builder import get_site_context
 from app.services.llm import LLMError, chat_completion
@@ -92,6 +93,151 @@ class ChatResult:
     ideas: list[dict[str, Any]] = field(default_factory=list)
     research: dict[str, Any] = field(default_factory=dict)
     context_tool_count: int = 0
+    # A removal proposed by Ultron, executed only after admin confirmation.
+    pending_action: dict[str, str] = field(default_factory=dict)
+
+
+# --------------------------------------------------------------------------- #
+# Administrative removals (proposal only - the UI executes after confirmation)
+# --------------------------------------------------------------------------- #
+
+# kind -> (table, columns used to find and label a row).
+DELETE_TABLES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "post": ("posts", ("id", "title", "slug")),
+    "tool": ("tools", ("id", "title", "slug")),
+    "message": ("inbox_messages", ("id", "tool_name", "name", "email")),
+    "idea": ("tool_ideas", ("id", "tool_name")),
+}
+
+DELETE_CONFIRM_RE = re.compile(
+    r"^\s*(?:yes|confirm|allow|approve|do\s+it|haan|han|theek|ok)"
+    r"\s+delete\s+(post|tool|message|idea)\s+([\w-]+)\s*$",
+    re.IGNORECASE,
+)
+DELETE_INTENT_RE = re.compile(
+    r"\b(?:delete|remove|drop|hatao|mitao)\b", re.IGNORECASE
+)
+DELETE_FILLER_RE = re.compile(
+    r"\b(?:post|posts|article|blog|tool|tools|idea|ideas|message|messages|"
+    r"request|please|now|yaar|bhi|ye|yeh|this|that|the|ker|kar|do|karo)\b",
+    re.IGNORECASE,
+)
+
+
+def _delete_kind(message: str) -> str | None:
+    """Which entity the owner wants to remove."""
+    text = message.lower()
+    if re.search(r"\b(post|posts|article|blog)\b", text):
+        return "post"
+    if re.search(r"\b(tool|tools)\b", text):
+        return "tool"
+    if re.search(r"\b(idea|ideas|research)\b", text):
+        return "idea"
+    if re.search(r"\b(message|messages|request|requests|inbox)\b", text):
+        return "message"
+    return None
+
+
+def _delete_target(message: str) -> str:
+    """Pull a quoted title, or the words after the delete verb, out of a turn."""
+    quoted = re.search(r"[\"“']([^\"”']{2,120})[\"”']", message)
+    if quoted:
+        return quoted.group(1).strip()
+    after = re.search(r"\b(?:delete|remove|drop|hatao|mitao)\s+(.+)$", message, re.I)
+    if not after:
+        return ""
+    cleaned = DELETE_FILLER_RE.sub(" ", after.group(1)).strip(" .,!?:;-")
+    return " ".join(cleaned.split())[:120]
+
+
+def _delete_label(kind: str, row: dict[str, Any]) -> str:
+    return str(
+        row.get("title")
+        or row.get("tool_name")
+        or row.get("name")
+        or row.get("id")
+        or kind
+    )
+
+
+def _find_delete_targets(kind: str, target: str) -> list[dict[str, Any]]:
+    """Find up to five rows that could be the requested removal target."""
+    table, columns = DELETE_TABLES[kind]
+    try:
+        rows = supabase_client.select(table, ",".join(columns))
+    except Exception as exc:  # noqa: BLE001 - keep the chat usable
+        log.warning("ultron_delete_lookup_failed", kind=kind, error=str(exc))
+        return []
+    if not target:
+        return rows[:5]
+
+    lowered = target.lower()
+    tokens = [token for token in re.findall(r"[a-z0-9]+", lowered) if len(token) > 2]
+    matches: list[dict[str, Any]] = []
+    for row in rows:
+        haystack = " ".join(str(row.get(column) or "") for column in columns).lower()
+        overlapping = sum(1 for token in tokens if token in haystack)
+        if lowered in haystack or overlapping >= max(1, len(tokens) // 2):
+            matches.append(row)
+    return matches[:5]
+
+
+def _handle_delete(message: str) -> ChatResult | None:
+    """Return a proposed/approved removal, or None for an ordinary chat turn."""
+    confirmed = DELETE_CONFIRM_RE.match(message)
+    if confirmed:
+        kind = confirmed.group(1).lower()
+        target_id = confirmed.group(2)
+        return ChatResult(
+            reply=f"Confirmed - removing that {kind} now.",
+            action="delete_approved",
+            mode=GENERAL_CHAT,
+            pending_action={"kind": kind, "id": target_id, "label": target_id},
+        )
+
+    if not DELETE_INTENT_RE.search(message):
+        return None
+
+    kind = _delete_kind(message)
+    if not kind:
+        return ChatResult(
+            reply="Tell me which kind of record to remove: a post, tool, idea, or inbox message.",
+            action="delete_confirm",
+            mode=GENERAL_CHAT,
+        )
+
+    matches = _find_delete_targets(kind, _delete_target(message))
+    if not matches:
+        return ChatResult(
+            reply=f"I could not find a {kind} matching that. Give me its title or id.",
+            action="delete_confirm",
+            mode=GENERAL_CHAT,
+        )
+    if len(matches) > 1:
+        lines = "\n".join(
+            f"- {_delete_label(kind, row)} (`{row.get('id')}`)" for row in matches
+        )
+        return ChatResult(
+            reply=f"I found {len(matches)} {kind}s:\n{lines}\nTell me which one to remove.",
+            action="delete_confirm",
+            mode=GENERAL_CHAT,
+        )
+
+    row = matches[0]
+    label = _delete_label(kind, row)
+    return ChatResult(
+        reply=(
+            f'Found "{label}". Removing it is permanent. '
+            f"Confirm with: confirm delete {kind} {row.get('id')}"
+        ),
+        action="delete_confirm",
+        mode=GENERAL_CHAT,
+        pending_action={
+            "kind": kind,
+            "id": str(row.get("id") or ""),
+            "label": label,
+        },
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -729,6 +875,12 @@ async def handle_chat(
     message = (message or "").strip()
     if not message:
         raise ChatEngineError("Write a message first.")
+
+    # Removals are never executed by the model: propose once, then let the
+    # authenticated admin UI carry out the confirmed deletion.
+    removal = _handle_delete(message)
+    if removal is not None:
+        return removal
 
     history_messages = _build_history(history)
     decision = await _resolve_intent(message, history_messages, mode)
