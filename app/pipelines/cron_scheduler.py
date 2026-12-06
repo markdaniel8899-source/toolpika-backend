@@ -10,6 +10,7 @@ from apscheduler.triggers.cron import CronTrigger
 
 from app.config import settings
 from app.pipelines.research_scout import next_topic, run_research_scout
+from app.services import chat_memory
 
 log = structlog.get_logger(__name__)
 
@@ -31,6 +32,14 @@ async def daily_research() -> None:
         )
     except Exception as exc:  # noqa: BLE001 - scheduler must not die
         log.error("cron_research_scout_failed", error=str(exc))
+
+
+async def purge_chat_memory() -> None:
+    """Drop the Ultron chat turns that fell out of the 24-hour window."""
+    try:
+        chat_memory.purge_expired()
+    except Exception as exc:  # noqa: BLE001 - the scheduler must not die
+        log.error("cron_chat_memory_purge_failed", error=str(exc))
 
 
 def start_scheduler() -> None:
@@ -56,6 +65,16 @@ def start_scheduler() -> None:
         id="cron:research_scout",
         replace_existing=True,
     )
+
+    # The chat memory is only useful for 24 hours, so the expired turns are
+    # dropped once a day.
+    scheduler.add_job(
+        purge_chat_memory,
+        trigger=CronTrigger(hour=4, minute=30, timezone=timezone.utc),
+        id="cron:chat_memory_purge",
+        replace_existing=True,
+    )
+
     if not scheduler.running:
         scheduler.start()
     log.info("cron_research_scout_installed", schedule=settings.cron_research_schedule)

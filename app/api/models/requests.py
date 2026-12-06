@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -23,6 +23,12 @@ class IdeaDelete(BaseModel):
     """One or more scouted ideas to remove from the inbox."""
 
     ids: list[str] = Field(min_length=1, max_length=15)
+
+
+class PostCoverDelete(BaseModel):
+    """The blog post whose stored cover image should be removed."""
+
+    slug: str = Field(min_length=1, max_length=200)
 
 
 class ChatMessage(BaseModel):
@@ -53,3 +59,8 @@ class ChatRequest(BaseModel):
         | None
     ) = None
     history: list[ChatMessage] = Field(default_factory=list, max_length=20)
+    session_id: str = Field(default="default", max_length=100)
+    # The removal card the admin currently has open. It lets a follow-up like
+    # "teno ko remove ker do" resolve the records that were just listed, even
+    # when the database memory is not available yet.
+    pending_action: dict[str, Any] | None = None

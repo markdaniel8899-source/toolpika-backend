@@ -35,9 +35,13 @@ from typing import Any
 import structlog
 
 from app.pipelines.research_scout import run_research_scout
-from app.services import supabase_client
+from app.services import chat_memory, supabase_client
 from app.services.competitor_research import build_competitor_context
-from app.services.context_builder import get_site_context
+from app.services.context_builder import (
+    get_posts_audit,
+    get_site_context,
+    get_tools_audit,
+)
 from app.services.llm import LLMError, chat_completion
 
 log = structlog.get_logger(__name__)
@@ -72,13 +76,17 @@ class ChatEngineError(RuntimeError):
 
 @dataclass
 class IntentDecision:
-    """The routed mode for one message."""
+    """The routed mode and structured action for one message."""
 
     mode: str = GENERAL_CHAT
     topic: str | None = None
     target: str | None = None
     is_greeting: bool = False
     source: str = "heuristic"
+    intent: str = "chat"
+    entity: str = ""
+    scope: str = "one"
+    target_hint: str = ""
 
 
 @dataclass
@@ -93,8 +101,9 @@ class ChatResult:
     ideas: list[dict[str, Any]] = field(default_factory=list)
     research: dict[str, Any] = field(default_factory=dict)
     context_tool_count: int = 0
-    # A removal proposed by Ultron, executed only after admin confirmation.
-    pending_action: dict[str, str] = field(default_factory=dict)
+    # An action proposed by Ultron, executed only after admin confirmation.
+    pending_action: dict[str, Any] = field(default_factory=dict)
+    intent: str = "chat"
 
 
 # --------------------------------------------------------------------------- #
@@ -104,9 +113,36 @@ class ChatResult:
 # kind -> (table, columns used to find and label a row).
 DELETE_TABLES: dict[str, tuple[str, tuple[str, ...]]] = {
     "post": ("posts", ("id", "title", "slug")),
-    "tool": ("tools", ("id", "title", "slug")),
+    "tool": ("tools", ("id", "title", "slug", "category")),
     "message": ("inbox_messages", ("id", "tool_name", "name", "email")),
-    "idea": ("tool_ideas", ("id", "tool_name")),
+    "idea": ("tool_ideas", ("id", "tool_name", "category")),
+}
+
+# The registry ships far more tools than Supabase has rows for, so a tool
+# removal always travels as "registry-<slug>". The admin UI then hides the
+# shipped tool instead of trying to delete a row that may not exist.
+REGISTRY_ID_PREFIX = "registry-"
+
+# How many records one proposal may carry. The UI removes them in batches.
+MAX_DELETE_BULK = 250
+
+# Plural forms used to read "remove the posts" as "remove every post".
+ENTITY_PLURALS: dict[str, str] = {
+    "post": "posts",
+    "tool": "tools",
+    "message": "messages",
+    "idea": "ideas",
+}
+
+# Number words, so "remove three posts" is a count and not a title.
+# These only count when they sit next to a record noun, because several of
+# them are ordinary words elsewhere ("do" is the Urdu imperative "kar do").
+COUNT_WORDS: dict[str, int] = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    "fifteen": 15, "twenty": 20, "thirty": 30, "fifty": 50, "hundred": 100,
+    "ek": 1, "teen": 3, "char": 4, "paanch": 5, "chhe": 6,
+    "saat": 7, "aath": 8, "nau": 9, "das": 10,
 }
 
 DELETE_CONFIRM_RE = re.compile(
@@ -114,40 +150,92 @@ DELETE_CONFIRM_RE = re.compile(
     r"\s+delete\s+(post|tool|message|idea)\s+([\w-]+)\s*$",
     re.IGNORECASE,
 )
-DELETE_INTENT_RE = re.compile(
-    r"\b(?:delete|remove|drop|hatao|mitao)\b", re.IGNORECASE
-)
-DELETE_FILLER_RE = re.compile(
-    r"\b(?:post|posts|article|blog|tool|tools|idea|ideas|message|messages|"
-    r"request|please|now|yaar|bhi|ye|yeh|this|that|the|ker|kar|do|karo)\b",
+# A bare approval resolves whatever Ultron proposed last.
+DELETE_APPROVE_RE = re.compile(
+    r"^\s*(?:allow|yes|confirm|approve|do\s+it|go\s+ahead|haan|han|theek|ok)"
+    r"\s*[.!]?\s*$",
     re.IGNORECASE,
+)
+DELETE_DENY_RE = re.compile(
+    r"^\s*(?:no|nope|nahi|nahin|cancel|stop|don't|dont|do\s+not|"
+    r"rehne\s*do|ruk\s?o|deny|reject|abort)\b",
+    re.IGNORECASE,
+)
+DELETE_INTENT_RE = re.compile(
+    r"\b(?:delete|remove|drop|erase|discard|hatao|hata\s?do|mitao|mita\s?do)\b",
+    re.IGNORECASE,
+)
+
+# The verbs, the entity nouns and the quantifiers are noise when the goal is
+# to work out WHICH record the owner means.
+DELETE_VERB_RE = re.compile(
+    r"\b(?:delete|remove|drop|erase|discard|"
+    r"hata\s?(?:o|na|do|de)|mita\s?(?:o|na|do|de)|"
+    r"ker\s?do|kar\s?do|kar\s?de|kardo|karo|karein|karena|kro|kro\s?do|"
+    r"de\s?do|dedo)\b",
+    re.IGNORECASE,
+)
+ENTITY_NOUN_RE = re.compile(
+    r"\b(?:post|posts|article|articles|blog|blogs|tool|tools|idea|ideas|"
+    r"message|messages|request|requests|inbox|category|categories|catagory)\b",
+    re.IGNORECASE,
+)
+QUANTIFIER_RE = re.compile(
+    r"\b(?:all|sab|sabhi|sari|saare|saray|teno|tenon|ino|inon|inhein|unhein|"
+    r"unho|itne|itni|itna|jitne|jitna|jitni|poora|poori|poore|pur|"
+    r"entire|whole|full|every|each|both|them|those|these|it|us|ko|ka|ki|ke|"
+    r"se|par|pe|ye|yeh|yhe|woh?)\b",
+    re.IGNORECASE,
+)
+
+# Low value words that only dilute the title match.
+DELETE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "please", "kindly", "now", "yaar", "bhi", "this", "that", "the", "a",
+        "an", "and", "or", "to", "from", "in", "on", "for", "my", "our", "you",
+        "your", "is", "are", "was", "were", "be", "been", "me", "of", "at",
+        "by", "with", "about", "just", "also", "there", "here", "sir", "bro",
+        "hai", "hain", "kr", "kar", "ker", "kro", "do", "de", "dena", "wala",
+    }
 )
 
 
 def _delete_kind(message: str) -> str | None:
     """Which entity the owner wants to remove."""
     text = message.lower()
-    if re.search(r"\b(post|posts|article|blog)\b", text):
+    if re.search(r"\b(idea|ideas)\b", text):
+        return "idea"
+    if re.search(r"\b(post|posts|article|articles|blog|blogs)\b", text):
         return "post"
     if re.search(r"\b(tool|tools)\b", text):
         return "tool"
-    if re.search(r"\b(idea|ideas|research)\b", text):
-        return "idea"
     if re.search(r"\b(message|messages|request|requests|inbox)\b", text):
         return "message"
     return None
 
 
 def _delete_target(message: str) -> str:
-    """Pull a quoted title, or the words after the delete verb, out of a turn."""
+    """Extract the words that identify WHICH record to remove.
+
+    Verbs, entity nouns and quantifiers ("all", "sari", "teno") are stripped,
+    so what is left names the record. An empty result means the owner pointed
+    back at something that was already discussed.
+    """
     quoted = re.search(r"[\"“']([^\"”']{2,120})[\"”']", message)
     if quoted:
         return quoted.group(1).strip()
-    after = re.search(r"\b(?:delete|remove|drop|hatao|mitao)\s+(.+)$", message, re.I)
-    if not after:
-        return ""
-    cleaned = DELETE_FILLER_RE.sub(" ", after.group(1)).strip(" .,!?:;-")
-    return " ".join(cleaned.split())[:120]
+
+    text = message.lower()
+    text = DELETE_VERB_RE.sub(" ", text)
+    text = QUANTIFIER_RE.sub(" ", text)
+    text = ENTITY_NOUN_RE.sub(" ", text)
+    text = re.sub(r"[^a-z0-9\s@._+-]", " ", text)
+    tokens = [
+        token
+        for token in text.split()
+        if token and token not in DELETE_STOPWORDS and not token.isdigit()
+    ]
+    return " ".join(tokens).strip(" .,!?:;-")[:120]
 
 
 def _delete_label(kind: str, row: dict[str, Any]) -> str:
@@ -155,22 +243,100 @@ def _delete_label(kind: str, row: dict[str, Any]) -> str:
         row.get("title")
         or row.get("tool_name")
         or row.get("name")
+        or row.get("slug")
         or row.get("id")
         or kind
     )
 
 
-def _find_delete_targets(kind: str, target: str) -> list[dict[str, Any]]:
-    """Find up to five rows that could be the requested removal target."""
-    table, columns = DELETE_TABLES[kind]
+def _safe_select(table: str, columns: str) -> list[dict[str, Any]]:
+    """Select rows and return [] when the table cannot be read."""
     try:
-        rows = supabase_client.select(table, ",".join(columns))
+        return supabase_client.select(table, columns)
     except Exception as exc:  # noqa: BLE001 - keep the chat usable
-        log.warning("ultron_delete_lookup_failed", kind=kind, error=str(exc))
+        log.warning("ultron_delete_lookup_failed", table=table, error=str(exc))
         return []
-    if not target:
-        return rows[:5]
 
+
+def _registry_tool_rows() -> list[dict[str, Any]]:
+    """Every shipped tool, in the shape the admin UI expects."""
+    try:
+        from app.services.tool_registry import load_registry_tools
+
+        return [
+            {
+                "id": f"{REGISTRY_ID_PREFIX}{tool.get('slug') or ''}",
+                "title": tool.get("name") or tool.get("slug") or "",
+                "slug": tool.get("slug") or "",
+                "category": tool.get("category") or "",
+            }
+            for tool in load_registry_tools()
+            if tool.get("slug")
+        ]
+    except Exception as exc:  # noqa: BLE001
+        log.warning("ultron_registry_lookup_failed", error=str(exc))
+        return []
+
+
+def _delete_rows(kind: str) -> list[dict[str, Any]]:
+    """Every record the owner could remove, in the shape the admin UI expects."""
+    table, columns = DELETE_TABLES[kind]
+    rows = _safe_select(table, ",".join(columns))
+    if kind != "tool":
+        return rows
+
+    # The registry is the source of truth for live tools, so a tool removal has
+    # to include every shipped tool and not only the handful with a row.
+    db_by_slug = {
+        str(row.get("slug") or ""): row
+        for row in rows
+        if str(row.get("slug") or "")
+    }
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for tool in _registry_tool_rows():
+        slug = str(tool.get("slug") or "")
+        if not slug:
+            continue
+        seen.add(slug)
+        db_row = db_by_slug.get(slug, {})
+        merged.append(
+            {
+                "id": f"{REGISTRY_ID_PREFIX}{slug}",
+                "title": tool.get("title") or slug,
+                "slug": slug,
+                "category": tool.get("category") or db_row.get("category") or "",
+            }
+        )
+    for slug, row in db_by_slug.items():
+        if slug in seen:
+            continue
+        merged.append(
+            {
+                "id": str(row.get("id") or ""),
+                "title": row.get("title") or slug,
+                "slug": slug,
+                "category": row.get("category") or "",
+            }
+        )
+    return merged
+
+
+def _find_delete_targets(
+    kind: str,
+    target: str,
+    scope: str = "one",
+) -> list[dict[str, Any]]:
+    """Find the rows a removal should cover.
+
+    ``scope="all"`` returns every matching row, so "remove all posts" really
+    means every post and not the first five.
+    """
+    rows = _delete_rows(kind)
+    if not target:
+        return rows[:MAX_DELETE_BULK] if scope == "all" else []
+
+    columns = DELETE_TABLES[kind][1]
     lowered = target.lower()
     tokens = [token for token in re.findall(r"[a-z0-9]+", lowered) if len(token) > 2]
     matches: list[dict[str, Any]] = []
@@ -179,65 +345,403 @@ def _find_delete_targets(kind: str, target: str) -> list[dict[str, Any]]:
         overlapping = sum(1 for token in tokens if token in haystack)
         if lowered in haystack or overlapping >= max(1, len(tokens) // 2):
             matches.append(row)
+    if scope == "all":
+        return matches[:MAX_DELETE_BULK]
     return matches[:5]
 
 
-def _handle_delete(message: str) -> ChatResult | None:
-    """Return a proposed/approved removal, or None for an ordinary chat turn."""
-    confirmed = DELETE_CONFIRM_RE.match(message)
-    if confirmed:
-        kind = confirmed.group(1).lower()
-        target_id = confirmed.group(2)
-        return ChatResult(
-            reply=f"Confirmed - removing that {kind} now.",
-            action="delete_approved",
-            mode=GENERAL_CHAT,
-            pending_action={"kind": kind, "id": target_id, "label": target_id},
-        )
+ALL_SCOPE_RE = re.compile(
+    r"\b(?:all|sab|sabhi|sari|saare|saray|teno|tenon|ino|inon|inhein|unhein|"
+    r"unho|itne|itni|itna|jitne|jitna|jitni|poora|poori|poore|pur|"
+    r"entire|whole|full|every|each|both)\b",
+    re.IGNORECASE,
+)
+CATEGORY_SCOPE_RE = re.compile(
+    r"\b(?:catagory|category|categories)\b", re.IGNORECASE
+)
+CATEGORY_NAMES = ("security", "image", "converter", "calculator", "code", "file", "text")
 
-    if not DELETE_INTENT_RE.search(message):
+
+def _delete_count(message: str) -> int | None:
+    """The exact number of records the owner asked for, if they gave one.
+
+    "remove 3 posts" means three posts, not every post. A bare "all" still
+    means every record, so the count is only read when the wording carries a
+    number and no "all" style quantifier.
+
+    A spelled-out number only counts when it sits right in front of a record
+    noun, because words like "do" are ordinary words elsewhere ("kar do" is
+    simply "please remove").
+    """
+    if ALL_SCOPE_RE.search(message):
         return None
 
-    kind = _delete_kind(message)
-    if not kind:
-        return ChatResult(
-            reply="Tell me which kind of record to remove: a post, tool, idea, or inbox message.",
-            action="delete_confirm",
-            mode=GENERAL_CHAT,
-        )
+    text = message.lower()
 
-    matches = _find_delete_targets(kind, _delete_target(message))
-    if not matches:
-        return ChatResult(
-            reply=f"I could not find a {kind} matching that. Give me its title or id.",
-            action="delete_confirm",
-            mode=GENERAL_CHAT,
-        )
-    if len(matches) > 1:
-        lines = "\n".join(
-            f"- {_delete_label(kind, row)} (`{row.get('id')}`)" for row in matches
-        )
-        return ChatResult(
-            reply=f"I found {len(matches)} {kind}s:\n{lines}\nTell me which one to remove.",
-            action="delete_confirm",
-            mode=GENERAL_CHAT,
-        )
+    # A digit is unambiguous: "remove 3 posts", "delete 2 tools".
+    match = re.search(r"\b(\d{1,3})\b", text)
+    if match:
+        count = int(match.group(1))
+        return count if 0 < count <= MAX_DELETE_BULK else None
 
-    row = matches[0]
-    label = _delete_label(kind, row)
+    # A spelled-out number only counts when it quantifies a record noun.
+    noun = r"(?:posts?|articles?|blogs?|tools?|ideas?|messages?|requests?)"
+    for word, count in COUNT_WORDS.items():
+        if re.search(rf"\b{word}\s+{noun}\b", text):
+            return count
+    return None
+
+
+def _delete_scope(
+    message: str,
+    entity: str,
+    decision_scope: str,
+    has_hint: bool,
+) -> str:
+    """Work out whether the owner means one record, every record or a category."""
+    if CATEGORY_SCOPE_RE.search(message):
+        return "category"
+    if ALL_SCOPE_RE.search(message):
+        return "all"
+    if has_hint:
+        # A concrete title always means one record, whatever the model guessed.
+        return "one"
+    if decision_scope in {"all", "category"}:
+        return decision_scope
+    plural = ENTITY_PLURALS.get(entity, "")
+    if plural and re.search(rf"\b{plural}\b", message, re.IGNORECASE):
+        return "all"
+    if entity == "post" and re.search(r"\b(?:articles|blogs)\b", message, re.IGNORECASE):
+        return "all"
+    return "one"
+
+
+def _is_referential(message: str) -> bool:
+    """True when the wording only points back at records already discussed."""
+    return not _delete_target(message)
+
+
+# "them", "teno", "sab" - the owner means the whole set.
+REFERENTIAL_ALL_RE = re.compile(
+    r"\b(?:all|sab|sabhi|sari|saare|saray|teno|tenon|ino|inon|inhein|unhein|"
+    r"unho|itne|itni|poora|poori|pur|entire|whole|every|each|both|them|"
+    r"those|these)\b",
+    re.IGNORECASE,
+)
+# "it", "ye", "that" - the owner means one record.
+REFERENTIAL_ONE_RE = re.compile(
+    r"\b(?:it|this|that|ye|yeh|yhe|woh?)\b", re.IGNORECASE,
+)
+
+
+def _plural(word: str, count: int) -> str:
+    """A tiny pluraliser so the reply reads like a colleague wrote it."""
+    if count == 1:
+        return word
+    if word.endswith("y") and not word.endswith(("ay", "ey", "iy", "oy", "uy")):
+        return f"{word[:-1]}ies"
+    if word.endswith(("s", "x", "z", "ch", "sh")):
+        return f"{word}es"
+    return f"{word}s"
+
+
+def _detect_entity_by_target(hint: str) -> str:
+    """Find which table a title belongs to when the owner did not say.
+
+    A quoted title ("delete \\"Strong Passwords\\"") names the record but not
+    its kind, so the tables are searched instead of asking the question again.
+    """
+    if not hint:
+        return ""
+    for kind in ("post", "tool", "message", "idea"):
+        if _find_delete_targets(kind, hint, "one"):
+            return kind
+    return ""
+
+
+def _entity_from_history(history: list[dict[str, str]]) -> str:
+    """Find the entity the admin was just talking about."""
+    for turn in reversed(history[-8:]):
+        if turn.get("role") != "user":
+            continue
+        entity = _delete_kind(turn.get("content", ""))
+        if entity:
+            return entity
+    return ""
+
+
+def _hint_from_history(history: list[dict[str, str]]) -> str:
+    """Find the title the admin mentioned a moment ago."""
+    for turn in reversed(history[-6:]):
+        if turn.get("role") != "user":
+            continue
+        hint = _delete_target(turn.get("content", ""))
+        if hint:
+            return hint
+    return ""
+
+
+def _resolve_category(text: str) -> str:
+    """Read a tool category out of a free-form phrase."""
+    lowered = text.lower()
+    for name in CATEGORY_NAMES:
+        if re.search(rf"\b{name}\b", lowered):
+            return name
+    return ""
+
+
+def _category_tool_ids(category: str) -> list[str]:
+    """Every shipped tool id that belongs to one category."""
+    return [
+        str(tool.get("id"))
+        for tool in _registry_tool_rows()
+        if str(tool.get("category") or "").lower() == category
+    ][:MAX_DELETE_BULK]
+
+
+def _propose_delete(
+    entity: str,
+    scope: str,
+    ids: list[str],
+    labels: list[str],
+    filter_value: str = "",
+) -> ChatResult:
+    count = len(ids)
+    where = f" in {filter_value}" if filter_value else ""
     return ChatResult(
         reply=(
-            f'Found "{label}". Removing it is permanent. '
-            f"Confirm with: confirm delete {kind} {row.get('id')}"
+            f"I found {count} {_plural(entity, count)}{where}. Review the list and "
+            "allow the removal if that is right."
         ),
-        action="delete_confirm",
+        action="delete_proposal",
         mode=GENERAL_CHAT,
+        intent="delete",
         pending_action={
-            "kind": kind,
-            "id": str(row.get("id") or ""),
-            "label": label,
+            "op": "delete",
+            "entity": entity,
+            "scope": scope,
+            "ids": ids,
+            "labels": labels,
+            "count": count,
         },
     )
+
+
+def _handle_action(
+    message: str,
+    history: list[dict[str, str]],
+    decision: IntentDecision,
+    pending: dict[str, Any] | None = None,
+) -> ChatResult | None:
+    """Resolve a context-aware, confirmation-only admin action."""
+    pending = pending or {}
+    pending_ids = [str(item) for item in (pending.get("ids") or [])]
+    has_pending = bool(pending_ids)
+
+    confirmed = DELETE_CONFIRM_RE.match(message)
+    if confirmed:
+        entity = confirmed.group(1).lower()
+        target_id = confirmed.group(2)
+        return ChatResult(
+            reply=f"Confirmed - removing that {entity} now.",
+            action="delete_approved",
+            mode=GENERAL_CHAT,
+            intent="delete",
+            pending_action={
+                "op": "delete",
+                "entity": entity,
+                "scope": "one",
+                "ids": [target_id],
+                "labels": [target_id],
+                "count": 1,
+            },
+        )
+
+    # "no" / "cancel" - drop the pending removal without touching the database.
+    if has_pending and DELETE_DENY_RE.match(message):
+        return ChatResult(
+            reply="Cancelled - nothing was removed.",
+            action="delete_denied",
+            mode=GENERAL_CHAT,
+            intent="delete",
+            pending_action={},
+        )
+
+    # "allow" - approve whatever Ultron proposed last.
+    if has_pending and DELETE_APPROVE_RE.match(message):
+        entity = str(pending.get("entity") or "record")
+        labels = [str(item) for item in (pending.get("labels") or pending_ids)]
+        return ChatResult(
+            reply=(
+                f"Confirmed - removing {len(pending_ids)} {entity}"
+                f"{'s' if len(pending_ids) != 1 else ''} now."
+            ),
+            action="delete_approved",
+            mode=GENERAL_CHAT,
+            intent="delete",
+            pending_action={
+                "op": "delete",
+                "entity": entity,
+                "scope": str(pending.get("scope") or "one"),
+                "ids": pending_ids,
+                "labels": labels or pending_ids,
+                "count": len(pending_ids),
+            },
+        )
+
+    if decision.intent != "delete" and not DELETE_INTENT_RE.search(message):
+        return None
+
+    # "all of them", "teno ko remove ker do" - the owner points back at the
+    # records Ultron listed a moment ago. Reuse them instead of asking again.
+    if has_pending and _is_referential(message):
+        entity = str(pending.get("entity") or "record")
+        labels = [str(item) for item in (pending.get("labels") or [])]
+        scope = "all" if ALL_SCOPE_RE.search(message) else str(pending.get("scope") or "one")
+        if scope == "one" and len(pending_ids) > 1:
+            scope = "all"
+
+        # "teno mein se 2 hata do" - the owner narrows the open card down.
+        limit = _delete_count(message)
+        ids = pending_ids
+        if limit is not None and limit < len(ids):
+            ids = ids[:limit]
+            labels = labels[:limit]
+            scope = "one" if limit == 1 else "all"
+        return _propose_delete(entity, scope, ids, labels or ids)
+
+    referential = _is_referential(message)
+    count = _delete_count(message)
+
+    if referential:
+        # No card is open, so the owner is pointing at whatever the
+        # conversation was about a moment ago - or at a kind they just named.
+        entity = _delete_kind(message) or _entity_from_history(history)
+        if not entity:
+            return ChatResult(
+                reply=(
+                    "Tell me which record to remove - a blog post, a tool, an "
+                    "inbox message or a saved idea."
+                ),
+                action="delete_proposal",
+                mode=GENERAL_CHAT,
+                intent="delete",
+            )
+        scope = _delete_scope(message, entity, decision.scope, False)
+        matches: list[dict[str, Any]] = []
+        if scope == "one":
+            candidate = _hint_from_history(history)
+            matches = _find_delete_targets(entity, candidate, "one")
+            if not matches:
+                if not history:
+                    return ChatResult(
+                        reply=(
+                            f"Which {entity} should I remove? Give me its title "
+                            "or id."
+                        ),
+                        action="delete_proposal",
+                        mode=GENERAL_CHAT,
+                        intent="delete",
+                    )
+                # "remove it" after a list means the whole set.
+                scope = "all"
+                matches = _find_delete_targets(entity, "", "all")
+        else:
+            matches = _find_delete_targets(entity, "", "all")
+
+        if count is not None and len(matches) > count:
+            # "remove 3 posts" means three posts, not every post.
+            matches = matches[:count]
+            scope = "one" if count == 1 else "all"
+
+        if not matches:
+            return ChatResult(
+                reply=f"There are no {entity} records to remove.",
+                action="delete_proposal",
+                mode=GENERAL_CHAT,
+                intent="delete",
+            )
+        ids = [str(row.get("id") or "") for row in matches if row.get("id")]
+        labels = [_delete_label(entity, row) for row in matches]
+        return _propose_delete(entity, scope, ids, labels)
+
+    entity = (
+        _delete_kind(message)
+        or decision.entity
+        or str(pending.get("entity") or "")
+        or _entity_from_history(history)
+    )
+    if CATEGORY_SCOPE_RE.search(message) and entity in {"", "post", "message", "idea"}:
+        # Tool categories are the only categories we can resolve.
+        entity = "tool"
+
+    hint = _delete_target(message) or _delete_target(str(decision.target_hint or ""))
+
+    if not entity:
+        # A quoted title names the record but not its kind: search for it.
+        entity = _detect_entity_by_target(hint)
+
+    if not entity:
+        return ChatResult(
+            reply=(
+                "Tell me which record to remove - a blog post, a tool, an inbox "
+                "message or a saved idea."
+            ),
+            action="delete_proposal",
+            mode=GENERAL_CHAT,
+            intent="delete",
+        )
+
+    scope = _delete_scope(message, entity, decision.scope, bool(hint))
+
+    if scope == "category":
+        category = _resolve_category(f"{hint} {message}")
+        if not category:
+            return ChatResult(
+                reply=(
+                    "Which tool category should I remove? For example: image, "
+                    "security or code."
+                ),
+                action="delete_proposal",
+                mode=GENERAL_CHAT,
+                intent="delete",
+            )
+        ids = _category_tool_ids(category)
+        if not ids:
+            return ChatResult(
+                reply=f"There are no tools in the {category} category.",
+                action="delete_proposal",
+                mode=GENERAL_CHAT,
+                intent="delete",
+            )
+        return _propose_delete("tool", "category", ids, ids, category)
+
+    matches = _find_delete_targets(entity, hint, scope)
+    if count is not None and len(matches) > count:
+        # "remove 3 posts" means three posts, not every post.
+        matches = matches[:count]
+        scope = "one" if count == 1 else "all"
+    if not matches:
+        if scope == "all" and not hint:
+            return ChatResult(
+                reply=f"There are no {entity} records to remove.",
+                action="delete_proposal",
+                mode=GENERAL_CHAT,
+                intent="delete",
+            )
+        detail = f" matching '{hint}'" if hint else ""
+        return ChatResult(
+            reply=(
+                f"I could not find a {entity}{detail}. Give me its title or id."
+            ),
+            action="delete_proposal",
+            mode=GENERAL_CHAT,
+            intent="delete",
+        )
+
+    ids = [str(row.get("id") or "") for row in matches if row.get("id")]
+    labels = [_delete_label(entity, row) for row in matches]
+    return _propose_delete(entity, scope, ids, labels)
 
 
 # --------------------------------------------------------------------------- #
@@ -350,6 +854,12 @@ COMPETITOR_PATTERNS: tuple[str, ...] = (
 )
 
 
+def _matches_competitor(message: str) -> bool:
+    return any(
+        re.search(pattern, message, re.IGNORECASE) for pattern in COMPETITOR_PATTERNS
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Prompts
 # --------------------------------------------------------------------------- #
@@ -381,8 +891,18 @@ Rules:
   our own inbox is {SITE_AUDIT}.
 - Never use {WEB_RESEARCH} for a question about our existing site.
 
+Also classify the underlying intent from the conversation, not just keywords:
+- "greet" for hellos only; "advice" for strategy discussions; "research" for
+  scouting new tool ideas in any wording; "audit" for checking our own data
+  (including missing meta titles/descriptions AND competitor comparisons);
+  "delete" when the owner wants a record removed; "chat" otherwise.
+For "delete", set entity to post, tool, message or idea; scope to one, all or
+category; and target_hint to the title, id or category mentioned. Use the
+prior conversation turns to resolve words like "teno", "sari", "all of them"
+or "inhein" - they usually refer to the records just listed.
+
 Return ONLY this JSON, nothing else:
-{{"mode": "<one mode>", "topic": "<short subject>", "target": "<our post or tool to compare, or empty>", "is_greeting": false}}"""
+{{"mode": "<one mode>", "intent": "<greet|advice|research|audit|delete|chat>", "entity": "<post|tool|message|idea|empty>", "scope": "<one|all|category>", "target_hint": "<title, id or category, or empty>", "topic": "<short subject>", "target": "<our post or tool to compare, or empty>", "is_greeting": false}}"""
 
 ULTRON_RULES = f"""You are {ULTRON_NAME}, Toolpika's internal Admin AI Co-Pilot. You are talking
 to the SITE OWNER - the person who runs Toolpika - not to a visitor.
@@ -486,6 +1006,75 @@ def _parse_json_object(raw: str) -> dict[str, Any] | None:
     return None
 
 
+def _research_topic(message: str) -> str:
+    """The subject of a research request, without the instruction around it.
+
+    "research CSV tools" and "find new tools for devops" are about "CSV tools"
+    and "devops", so the scout searches for the subject rather than for the
+    instruction.
+    """
+    original = (message or "").strip()
+    text = original
+
+    # The instruction and the channel can sit in any order ("search on web for
+    # csv tools", "net se search karo"), so both are peeled off until the
+    # wording stops changing.
+    for _ in range(3):
+        before = text
+
+        # The instruction itself.
+        text = re.sub(
+            r"^\s*(?:please\s+)?(?:can\s+you\s+)?"
+            r"(?:please\s+)?(?:do\s+)?(?:a\s+)?"
+            r"(?:web\s*research|research|web\s*search|search|scout|look\s*up|"
+            r"find|discover|explore|check|scan|search\s+for|look\s+on)"
+            r"\s*",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+
+        # "search on web for csv tools", "net se search karo" - the channel and
+        # the preposition in front of the subject.
+        text = re.sub(
+            r"^\s*(?:on\s+web\s+for|on\s+the\s+web\s+for|from\s+the\s+web\s+for|"
+            r"on\s+web|from\s+web|net\s+se|web\s+se|online\s+se)\s+",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+
+        if text == before:
+            break
+
+    # "tools for devops" is about "devops".
+    text = re.sub(
+        r"^\s*(?:some\s+|any\s+|new\s+|trending\s+|niche\s+|best\s+|good\s+|"
+        r"top\s+)?(?:tools?|ideas?|niches?)\s+(?:for|on|in|about|around)\s+",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r"^\s*(?:some\s+|any\s+|new\s+|trending\s+|niche\s+|best\s+|good\s+|top\s+)?"
+        r"(?:tools?|ideas?|niches?)\s+",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    # The politeness and the command around it.
+    text = re.sub(
+        r"\s*(?:please|now|for\s+me|kar\s?do|kar\s?de|karo|kro|kr\s?do|"
+        r"dena|do\s+it|then)\s*$",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"\s*(?:for|on|about|regarding|around|of)\s*$", "", text, flags=re.IGNORECASE)
+    text = text.strip(" .,!?:;-")
+    return (text or original)[:200]
+
 def _heuristic_intent(message: str) -> IntentDecision:
     """Classify a message without the model. Used only as a fallback."""
     text = (message or "").strip()
@@ -493,26 +1082,81 @@ def _heuristic_intent(message: str) -> IntentDecision:
         return IntentDecision(mode=GENERAL_CHAT)
 
     if GREETING_RE.match(text):
-        return IntentDecision(mode=GENERAL_CHAT, is_greeting=True, source="heuristic")
+        return IntentDecision(
+            mode=GENERAL_CHAT,
+            is_greeting=True,
+            source="heuristic",
+            intent="greet",
+        )
 
     def _matches(patterns: tuple[str, ...]) -> bool:
         return any(re.search(pattern, text, re.IGNORECASE) for pattern in patterns)
 
-    # A question about our own dashboard wins over a generic market read,
-    # unless the owner explicitly asks to scout the web.
+    if DELETE_INTENT_RE.search(text):
+        scope = "one"
+        if CATEGORY_SCOPE_RE.search(text):
+            scope = "category"
+        elif ALL_SCOPE_RE.search(text):
+            scope = "all"
+        else:
+            entity = _delete_kind(text) or ""
+            plural = ENTITY_PLURALS.get(entity, "")
+            if plural and re.search(rf"\b{plural}\b", text, re.IGNORECASE):
+                scope = "all"
+        return IntentDecision(
+            mode=SITE_AUDIT,
+            topic=text[:200],
+            source="heuristic",
+            intent="delete",
+            entity=_delete_kind(text) or "",
+            scope=scope,
+            target_hint=_delete_target(text),
+        )
+
+    audit_patterns = (
+        r"\b(meta|seo|title|description|missing|audit|check|inspect)\b",
+        r"\b(kya|check\s*karo|dekh|batao)\b",
+    )
+    if _matches(audit_patterns) and (
+        _matches(OWN_SITE_PATTERNS) or _matches(SITE_AUDIT_PATTERNS)
+    ):
+        return IntentDecision(
+            mode=COMPETITOR_COMPARE if _matches(COMPETITOR_PATTERNS) else SITE_AUDIT,
+            topic=text[:200],
+            source="heuristic",
+            intent="audit",
+            target_hint=text[:120],
+        )
+
     if _matches(OWN_SITE_PATTERNS) and not _matches(RESEARCH_PATTERNS):
-        return IntentDecision(mode=SITE_AUDIT, topic=text[:200], source="heuristic")
+        return IntentDecision(
+            mode=SITE_AUDIT, topic=text[:200], source="heuristic", intent="audit"
+        )
 
     if _matches(RESEARCH_PATTERNS) or _matches(MARKET_DEMAND_PATTERNS):
-        return IntentDecision(mode=WEB_RESEARCH, topic=text[:200], source="heuristic")
+        return IntentDecision(
+            mode=WEB_RESEARCH,
+            topic=_research_topic(text),
+            source="heuristic",
+            intent="research",
+        )
 
     if _matches(COMPETITOR_PATTERNS):
-        return IntentDecision(mode=COMPETITOR_COMPARE, topic=text[:200], source="heuristic")
+        return IntentDecision(
+            mode=COMPETITOR_COMPARE,
+            topic=text[:200],
+            source="heuristic",
+            intent="audit",
+        )
 
     if _matches(SITE_AUDIT_PATTERNS):
-        return IntentDecision(mode=SITE_AUDIT, topic=text[:200], source="heuristic")
+        return IntentDecision(
+            mode=SITE_AUDIT, topic=text[:200], source="heuristic", intent="audit"
+        )
 
-    return IntentDecision(mode=GENERAL_CHAT, topic=text[:200], source="heuristic")
+    return IntentDecision(
+        mode=GENERAL_CHAT, topic=text[:200], source="heuristic", intent="chat"
+    )
 
 
 def _route_with_model(
@@ -549,12 +1193,19 @@ def _route_with_model(
     target = str(parsed.get("target") or "").strip() or None
     is_greeting = bool(parsed.get("is_greeting"))
 
+    intent = str(parsed.get("intent") or "").strip().lower() or "chat"
+    entity = str(parsed.get("entity") or "").strip().lower()
+    scope = str(parsed.get("scope") or "one").strip().lower()
     return IntentDecision(
         mode=mode,
         topic=topic,
         target=target,
         is_greeting=is_greeting,
         source="model",
+        intent=intent if intent in {"greet", "advice", "research", "audit", "delete", "chat"} else "chat",
+        entity=entity if entity in {"post", "tool", "message", "idea"} else "",
+        scope=scope if scope in {"one", "all", "category"} else "one",
+        target_hint=str(parsed.get("target_hint") or "")[:120],
     )
 
 
@@ -766,10 +1417,9 @@ async def _answer_grounded(
         if decision.is_greeting:
             reply = _ultron_greeting(tool_count)
         elif mode == SITE_AUDIT:
-            reply = (
-                "I could not read the site context just now, so I cannot quote live "
-                "numbers. The audit queries failed - retry once the database is reachable."
-            )
+            # The deterministic audit is the fallback: it quotes live numbers
+            # even when the model is unreachable.
+            reply = _answer_audit(message).reply
         else:
             reply = (
                 "I could not reach the model just now. The live catalogue is still "
@@ -783,6 +1433,7 @@ async def _answer_grounded(
         topic=decision.topic,
         target=decision.target,
         context_tool_count=tool_count,
+        intent=decision.intent,
     )
 
 
@@ -825,6 +1476,7 @@ async def _run_competitor_compare(
         topic=topic or None,
         target=decision.target,
         context_tool_count=tool_count,
+        intent="audit",
     )
 
 
@@ -858,6 +1510,47 @@ async def _run_web_research(
             "sources_count": result.sources_count,
             "queries_run": result.queries_run,
         },
+        intent="research",
+    )
+
+
+def _answer_audit(message: str) -> ChatResult:
+    """Read-only audit of missing SEO metadata across tools and posts."""
+    try:
+        posts = get_posts_audit()
+        tools = get_tools_audit()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("ultron_audit_failed", error=str(exc))
+        return ChatResult(
+            reply="I could not read the audit data just now. Check Supabase and retry.",
+            action="audit",
+            mode=SITE_AUDIT,
+            intent="audit",
+        )
+
+    missing_posts = [
+        line
+        for line in posts.get("lines", [])
+        if "seo_title: NO" in line or "seo_description: NO" in line
+    ]
+    tool_missing = list(dict.fromkeys(
+        list(tools.get("missing_seo_title", []))
+        + list(tools.get("missing_seo_description", []))
+    ))
+
+    lines: list[str] = []
+    lines.append(f"Blog: {posts.get('total', 0)} posts, {posts.get('published', 0)} published, {posts.get('drafts', 0)} drafts.")
+    lines.append(f"Posts missing a custom SEO title or description: {len(missing_posts)}.")
+    lines.extend(f"- {line}" for line in missing_posts[:8])
+    lines.append(f"Tools missing a custom SEO title or description: {len(tool_missing)}.")
+    lines.extend(f"- {slug}" for slug in tool_missing[:12])
+    lines.append("Nothing was changed - this is a read-only audit.")
+
+    return ChatResult(
+        reply="\n".join(lines),
+        action="audit",
+        mode=SITE_AUDIT,
+        intent="audit",
     )
 
 
@@ -866,36 +1559,129 @@ async def _run_web_research(
 # --------------------------------------------------------------------------- #
 
 
+def _is_own_site_audit(message: str) -> bool:
+    """True when a message is about our own dashboard, not the wider market."""
+    own_site = any(
+        re.search(pattern, message, re.IGNORECASE) for pattern in OWN_SITE_PATTERNS
+    )
+    research = any(
+        re.search(pattern, message, re.IGNORECASE) for pattern in RESEARCH_PATTERNS
+    )
+    return own_site and not research
+
+
+def _apply_intent_family(decision: IntentDecision, message: str) -> None:
+    """Let the structured intent decide the family of work for this turn.
+
+    The router already understands free-form wording, so the intent it
+    returns wins over the coarser mode: a greeting greets, an advice request
+    advises, any research wording scouts the web and an audit reads our data.
+    """
+    if decision.intent == "greet":
+        decision.mode = GENERAL_CHAT
+        decision.is_greeting = True
+        return
+    if decision.intent == "advice":
+        decision.mode = GENERAL_CHAT
+        return
+    if decision.intent == "research":
+        # A question about our own dashboard is an audit, not a web scout.
+        decision.mode = SITE_AUDIT if _is_own_site_audit(message) else WEB_RESEARCH
+        return
+    if decision.intent == "audit" and decision.mode not in {
+        SITE_AUDIT,
+        COMPETITOR_COMPARE,
+    }:
+        decision.mode = SITE_AUDIT
+
+
+def _remember(
+    session_id: str,
+    role: str,
+    content: str,
+    pending_action: dict[str, Any] | None = None,
+) -> None:
+    """Persist one turn so the next turn can resolve "teno" and "all of them"."""
+    metadata: dict[str, Any] = {}
+    if pending_action is not None:
+        metadata["pending_action"] = pending_action
+    try:
+        chat_memory.append_turn(
+            session_id,
+            role,
+            content,
+            metadata=metadata or None,
+        )
+    except Exception as exc:  # noqa: BLE001 - memory must never break the chat
+        log.warning("ultron_memory_write_failed", error=str(exc))
+
+
 async def handle_chat(
     message: str,
     mode: str | None = None,
     history: list[dict[str, str]] | None = None,
+    session_id: str = "default",
+    pending_action: dict[str, Any] | None = None,
 ) -> ChatResult:
     """Handle one admin chat turn with Ultron."""
     message = (message or "").strip()
     if not message:
         raise ChatEngineError("Write a message first.")
 
-    # Removals are never executed by the model: propose once, then let the
-    # authenticated admin UI carry out the confirmed deletion.
-    removal = _handle_delete(message)
-    if removal is not None:
-        return removal
+    # The browser cache is the fast path; Supabase is the durable one.
+    stored = chat_memory.load_turns(session_id)
+    history_messages = _build_history(stored or history)
 
-    history_messages = _build_history(history)
+    # The open removal card can come from the admin UI or from the durable
+    # memory. The UI wins, because it knows which card is on screen.
+    pending = dict(pending_action or {})
+    remembered = chat_memory.load_pending_action(session_id)
+    if not pending.get("ids") and remembered.get("ids"):
+        pending = remembered
+
     decision = await _resolve_intent(message, history_messages, mode)
+
+    # Destructive actions are only proposed here; the authenticated admin UI
+    # executes them after an explicit Allow, using the current context.
+    action = _handle_action(message, history_messages, decision, pending)
+    if action is not None:
+        _remember(session_id, "user", message)
+        # An executed or denied proposal clears the stored card, so a later
+        # "all of them" cannot point at records that are already gone.
+        stored_pending = (
+            {} if action.action == "delete_approved" else action.pending_action
+        )
+        _remember(session_id, "assistant", action.reply, stored_pending)
+        return action
+
+    _apply_intent_family(decision, message)
 
     log.info(
         "ultron_routed",
         mode=decision.mode,
+        intent=decision.intent,
         source=decision.source,
         greeting=decision.is_greeting,
     )
 
-    if decision.mode == WEB_RESEARCH:
-        return await _run_web_research(decision, history_messages, message)
-    if decision.mode == COMPETITOR_COMPARE:
-        return await _run_competitor_compare(decision, history_messages, message)
-    if decision.mode == SITE_AUDIT:
-        return await _answer_grounded(decision, history_messages, SITE_AUDIT, message)
-    return await _answer_grounded(decision, history_messages, GENERAL_CHAT, message)
+    _remember(session_id, "user", message)
+
+    if decision.intent == "audit" or decision.mode == SITE_AUDIT:
+        # Competitor comparison is part of the audit family.
+        if _matches_competitor(message) or decision.mode == COMPETITOR_COMPARE:
+            result = await _run_competitor_compare(decision, history_messages, message)
+        else:
+            result = await _answer_grounded(
+                decision, history_messages, SITE_AUDIT, message
+            )
+    elif decision.mode == WEB_RESEARCH:
+        result = await _run_web_research(decision, history_messages, message)
+    elif decision.mode == COMPETITOR_COMPARE:
+        result = await _run_competitor_compare(decision, history_messages, message)
+    elif decision.mode == SITE_AUDIT:
+        result = await _answer_grounded(decision, history_messages, SITE_AUDIT, message)
+    else:
+        result = await _answer_grounded(decision, history_messages, GENERAL_CHAT, message)
+
+    _remember(session_id, "assistant", result.reply, result.pending_action)
+    return result

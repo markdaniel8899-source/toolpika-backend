@@ -134,6 +134,44 @@ def delete_in(
         raise
 
 
+def select_recent(
+    table: str,
+    columns: str,
+    since: str,
+    filters: dict[str, Any] | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Select recent rows (newest first) created at or after ``since``."""
+    try:
+        query = get_client().table(table).select(columns).gte("created_at", since)
+        for key, value in (filters or {}).items():
+            query = query.eq(key, value)
+        response = query.order("created_at", desc=True).limit(limit).execute()
+        return list(response.data or [])
+    except Exception as exc:
+        log.error("supabase_select_recent_failed", table=table, error=str(exc))
+        raise
+
+
+def delete_older_than(
+    table: str,
+    column: str,
+    cutoff: str,
+) -> list[dict[str, Any]]:
+    """Delete rows whose ``column`` is older than ``cutoff``."""
+    try:
+        response = get_client().table(table).delete().lt(column, cutoff).execute()
+        return list(response.data or [])
+    except Exception as exc:
+        log.error(
+            "supabase_delete_older_than_failed",
+            table=table,
+            column=column,
+            error=str(exc),
+        )
+        raise
+
+
 def select_where(
     table: str, columns: str = "*", **filters: Any
 ) -> list[dict[str, Any]]:

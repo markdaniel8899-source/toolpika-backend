@@ -15,6 +15,7 @@ from app.pipelines.research_scout import (
     next_topic,
     titles_match,
 )
+from app.services import tavily
 
 
 class FakeResponse:
@@ -51,11 +52,11 @@ def test_search_tavily_uses_researcher_key(monkeypatch):
             }
         )
 
-    monkeypatch.setattr(research_scout.httpx, "post", fake_post)
-    monkeypatch.setattr(research_scout.settings, "researcher_tavily_api_key", "tvly-test")
-    monkeypatch.setattr(research_scout.settings, "tavily_api_key", "")
+    monkeypatch.setattr(tavily.httpx, "post", fake_post)
+    monkeypatch.setattr(tavily.settings, "researcher_tavily_api_key", "tvly-test")
+    monkeypatch.setattr(tavily.settings, "tavily_api_key", "")
     results = research_scout.search_tavily("need a tool")
-    assert seen["url"] == research_scout.settings.researcher_tavily_base_url
+    assert seen["url"] == tavily.settings.researcher_tavily_base_url
     assert seen["payload"]["api_key"] == "tvly-test"
     assert len(results) == 2
     assert results[0]["query"] == "need a tool"

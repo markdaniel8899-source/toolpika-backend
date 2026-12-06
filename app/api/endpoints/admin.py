@@ -6,13 +6,19 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
-from app.api.models.requests import ChatRequest, IdeaDelete, IdeaStatusUpdate
+from app.api.models.requests import (
+    ChatRequest,
+    IdeaDelete,
+    IdeaStatusUpdate,
+    PostCoverDelete,
+)
 from app.api.models.responses import ChatResponse, ToolIdea, as_idea
 from app.config import settings
 from app.pipelines.chat_engine import ChatEngineError, handle_chat
 from app.pipelines.research_scout import ResearchScoutError
 from app.services import supabase_client
 from app.services.llm import provider_chain
+from app.services.r2 import delete_blog_cover
 from app.services.tool_registry import load_registry_tools
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -40,7 +46,13 @@ async def chat(payload: ChatRequest) -> ChatResponse:
     """Chat with Ultron; the model routes the turn and may trigger the scout."""
     history = [item.model_dump() for item in payload.history]
     try:
-        result = await handle_chat(payload.message, payload.mode, history)
+        result = await handle_chat(
+            payload.message,
+            payload.mode,
+            history,
+            payload.session_id,
+            payload.pending_action,
+        )
     except (ChatEngineError, ResearchScoutError) as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return ChatResponse(
@@ -53,6 +65,7 @@ async def chat(payload: ChatRequest) -> ChatResponse:
         research=result.research,
         context_tool_count=result.context_tool_count,
         pending_action=result.pending_action,
+        intent=result.intent,
     )
 
 
@@ -104,3 +117,17 @@ async def delete_idea(idea_id: str) -> dict[str, Any]:
     if not deleted:
         raise HTTPException(status_code=404, detail="Idea not found.")
     return {"ok": True, "id": idea_id}
+
+
+@router.delete("/posts/cover")
+async def delete_post_cover(payload: PostCoverDelete) -> dict[str, Any]:
+    """Remove the stored cover image of a blog post.
+
+    The admin dashboard calls this after a post was deleted, so the object
+    store does not keep an orphan image behind.
+    """
+    slug = payload.slug.strip()
+    if not slug or "/" in slug or ".." in slug:
+        raise HTTPException(status_code=400, detail="Invalid post slug.")
+    removed = delete_blog_cover(slug)
+    return {"ok": True, "slug": slug, "removed": removed}

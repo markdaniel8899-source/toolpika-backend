@@ -29,7 +29,7 @@ from typing import Any
 import structlog
 
 from app.services import supabase_client
-from app.services.tool_registry import load_registry_tools, registry_category_counts
+from app.services.tool_registry import load_registry_tools
 
 log = structlog.get_logger(__name__)
 
@@ -146,6 +146,29 @@ def _list_with_overflow(values: list[str], limit: int) -> str:
 # --------------------------------------------------------------------------- #
 
 
+def _hidden_tool_slugs() -> set[str]:
+    """The slugs the admin removed from the live catalogue.
+
+    A removed tool is hidden in two places: the ``site_settings.hidden_tools``
+    list and the ``tools.status = "hidden"`` rows. Both are read here so the
+    co-pilot never offers, counts or audits a tool that is no longer live.
+    """
+    slugs: set[str] = set()
+    for row in _safe_select("site_settings", "key,value"):
+        if _text(row.get("key")) != "hidden_tools":
+            continue
+        for slug in _text(row.get("value")).split(","):
+            clean = slug.strip()
+            if clean:
+                slugs.add(clean)
+    for row in _safe_select("tools", "slug,status"):
+        if _text(row.get("status")).lower() == "hidden":
+            slug = _text(row.get("slug"))
+            if slug:
+                slugs.add(slug)
+    return slugs
+
+
 def _supabase_tools() -> list[dict[str, str]]:
     """Return published tools from Supabase, or an empty list when offline."""
     rows = _safe_select("tools", "slug,title,status,category")
@@ -169,10 +192,13 @@ def _supabase_tools() -> list[dict[str, str]]:
 
 def get_existing_tools() -> list[dict[str, str]]:
     """Return every live tool: the registry first, then Supabase-only extras."""
+    hidden = _hidden_tool_slugs()
     tools: list[dict[str, str]] = []
     seen: set[str] = set()
 
     for tool in load_registry_tools():
+        if tool["slug"] in hidden:
+            continue
         seen.add(tool["slug"])
         tools.append(
             {
@@ -183,7 +209,7 @@ def get_existing_tools() -> list[dict[str, str]]:
         )
 
     for tool in _supabase_tools():
-        if tool["slug"] in seen:
+        if tool["slug"] in seen or tool["slug"] in hidden:
             continue
         seen.add(tool["slug"])
         tools.append(tool)
@@ -192,18 +218,21 @@ def get_existing_tools() -> list[dict[str, str]]:
         tools = [
             {"slug": slug, "name": name, "category": ""}
             for slug, name in FALLBACK_TOOLS
+            if slug not in hidden
         ]
     return tools
 
 
 def get_category_summary() -> str:
-    """Return a compact ``category: count`` summary of the live catalogue."""
-    counts = registry_category_counts()
-    if not counts:
-        counts = {}
-        for tool in get_existing_tools():
-            category = tool["category"] or "other"
-            counts[category] = counts.get(category, 0) + 1
+    """Return a compact ``category: count`` summary of the live catalogue.
+
+    The counts come from the live tool list, so a removed tool is not counted
+    and the summary matches what the site actually shows.
+    """
+    counts: dict[str, int] = {}
+    for tool in get_existing_tools():
+        category = tool["category"] or "other"
+        counts[category] = counts.get(category, 0) + 1
     return ", ".join(f"{category}: {count}" for category, count in sorted(counts.items()))
 
 
@@ -232,6 +261,7 @@ def get_tools_audit() -> dict[str, Any]:
     still matches the registry default.
     """
     registry = load_registry_tools()
+    hidden = _hidden_tool_slugs()
     rows = _safe_select("tools", "slug,title,category,seo_title,seo_description,status")
     by_slug = {_text(row.get("slug")): row for row in rows if _text(row.get("slug"))}
 
@@ -241,6 +271,9 @@ def get_tools_audit() -> dict[str, Any]:
 
     for tool in registry:
         slug = tool["slug"]
+        if slug in hidden:
+            # A removed tool is no longer live, so it is not audited.
+            continue
         row = by_slug.get(slug)
         if not row:
             missing_seo_title.append(slug)
