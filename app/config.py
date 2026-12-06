@@ -13,8 +13,10 @@ pipeline stages.
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 CORS_ORIGINS = [
@@ -110,8 +112,12 @@ class Settings(BaseSettings):
     cron_research_enabled: bool = True
     cron_research_schedule: str = "0 3 * * *"
 
-    # Cover photography (text-free stock images; Pexels is an optional fallback)
-    pixabay_api_key: str = ""
+    # Cover photography (text-free stock images; Pexels is an optional fallback).
+    # Declared explicitly so a plain process environment is honoured even when
+    # pydantic-settings is not reading a .env file (e.g. a container).
+    pixabay_api_key: str = Field(
+        default_factory=lambda: os.getenv("PIXABAY_API_KEY", "")
+    )
     pexels_api_key: str = ""
 
     # Cloudflare R2 (S3-compatible)

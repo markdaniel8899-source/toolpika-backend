@@ -13,6 +13,7 @@ from __future__ import annotations
 import html
 import io
 import re
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -54,6 +55,22 @@ COVER_QUERIES: dict[str, str] = {
     "file": "documents files office desk",
     "text": "writing notes desk technology",
 }
+
+# When a tool-specific search is too thin, retry with a deliberately broad,
+# visual category query. These almost always return plenty of text-free photos.
+BROAD_COVER_QUERIES: dict[str, str] = {
+    "security": "cybersecurity encryption abstract",
+    "code": "programming code screen",
+    "image": "digital photography color",
+    "converter": "modern minimalist workspace data",
+    "calculator": "modern minimalist workspace data",
+    "text": "modern minimalist workspace data",
+    "file": "modern minimalist workspace data",
+}
+DEFAULT_BROAD_COVER_QUERY = "modern minimalist workspace data"
+
+MIN_PIXABAY_PHOTOS = 3
+MIN_PHOTO_WIDTH = 1000
 
 # Tags that usually mean the photograph contains baked-in text.
 TEXT_TAGS = re.compile(
@@ -358,29 +375,52 @@ def _cover_query(topic: str, category: str) -> str:
     return f"{focus} {base}"[:180] if focus else base
 
 
+def _broad_cover_query(category: str) -> str:
+    """Wide visual query used when the tool-specific search is too thin."""
+    return BROAD_COVER_QUERIES.get(category.lower(), DEFAULT_BROAD_COVER_QUERY)
+
+
 def _looks_text_free(text: str) -> bool:
     return not TEXT_TAGS.search(text or "")
 
 
-def _pixabay_candidates(topic: str, category: str) -> list[dict[str, str]]:
+def _pixabay_search(query: str) -> tuple[list[dict[str, str]], str]:
+    """Run one Pixabay search.
+
+    Returns ``(candidates, reason)``. ``reason`` is empty on success and
+    otherwise carries the exact HTTP status or failure detail, so a fallback
+    is never silent.
+    """
     if not settings.pixabay_api_key:
-        return []
-    response = httpx.get(
-        "https://pixabay.com/api/",
-        params={
-            "key": settings.pixabay_api_key,
-            "q": _cover_query(topic, category),
-            "image_type": "photo",
-            "orientation": "horizontal",
-            "min_width": 1200,
-            "per_page": 20,
-            "safesearch": "true",
-        },
-        timeout=25,
-    )
-    response.raise_for_status()
+        return [], "missing PIXABAY_API_KEY"
+    try:
+        response = httpx.get(
+            "https://pixabay.com/api/",
+            params={
+                "key": settings.pixabay_api_key,
+                "q": query,
+                "image_type": "photo",
+                "orientation": "horizontal",
+                "min_width": MIN_PHOTO_WIDTH,
+                "per_page": 20,
+                "safesearch": "true",
+            },
+            timeout=25,
+        )
+        status = getattr(response, "status_code", 200)
+        if status != 200:
+            return [], f"HTTP {status}"
+        response.raise_for_status()
+        payload = response.json()
+    except Exception as exc:  # noqa: BLE001 - the caller logs and falls back
+        return [], f"request failed: {exc}"
+    if not isinstance(payload, dict):
+        return [], "invalid JSON response"
+    if payload.get("error"):
+        return [], f"API error: {payload['error']}"
+
     candidates: list[dict[str, str]] = []
-    for hit in response.json().get("hits", []):
+    for hit in payload.get("hits", []):
         # Pixabay reports the original dimensions as imageWidth/imageHeight
         # (and the web version as webformatWidth/webformatHeight). The old
         # width/height lookup always yielded zero, so every photo was rejected
@@ -397,7 +437,8 @@ def _pixabay_candidates(topic: str, category: str) -> list[dict[str, str]]:
             or hit.get("height")
             or 0
         )
-        if width < 1200 or height < 630:
+        # Landscape only, and wide enough for a 1200x630 crop.
+        if width < MIN_PHOTO_WIDTH or width <= height:
             continue
         if not _looks_text_free(str(hit.get("tags") or "")):
             continue
@@ -409,7 +450,56 @@ def _pixabay_candidates(topic: str, category: str) -> list[dict[str, str]]:
         )
         if url:
             candidates.append({"id": f"pixabay-{hit.get('id')}", "url": url})
+    return candidates, ""
+
+
+def _pixabay_candidates(topic: str, category: str) -> list[dict[str, str]]:
+    """Search by tool title, then retry with a broad category query if thin."""
+    specific = _cover_query(topic, category)
+    broad = _broad_cover_query(category)
+    queries = [specific] if broad == specific else [specific, broad]
+
+    candidates: list[dict[str, str]] = []
+    seen: set[str] = set()
+    reasons: list[str] = []
+    for index, query in enumerate(queries):
+        found, reason = _pixabay_search(query)
+        if reason:
+            reasons.append(f"{query!r}: {reason}")
+        for candidate in found:
+            if candidate["id"] in seen:
+                continue
+            seen.add(candidate["id"])
+            candidates.append(candidate)
+        if len(candidates) >= MIN_PIXABAY_PHOTOS:
+            break
+        if index == 0 and len(queries) > 1:
+            log.warning(
+                "pixabay_fallback_triggered",
+                stage="broad_category_query",
+                category=category,
+                query=query,
+                photos=len(candidates),
+                reason="; ".join(reasons)
+                or f"only {len(candidates)} landscape photos with width >= {MIN_PHOTO_WIDTH}",
+            )
+
+    if len(candidates) < MIN_PIXABAY_PHOTOS:
+        log.warning(
+            "pixabay_fallback_triggered",
+            stage="insufficient_photos",
+            category=category,
+            photos=len(candidates),
+            reason="; ".join(reasons)
+            or f"only {len(candidates)} landscape photos with width >= {MIN_PHOTO_WIDTH}",
+        )
     return candidates
+
+
+def _cache_busted(url: str) -> str:
+    """Add a time-based query parameter so a stale gradient is never served."""
+    separator = "&" if "?" in url else "?"
+    return f"{url}{separator}v={int(time.time())}"
 
 
 def _pexels_candidates(topic: str, category: str) -> list[dict[str, str]]:
@@ -539,20 +629,27 @@ def run_visual_architect(
             photo_id = candidate["id"]
             # Persist the id on the post through the cover URL, so existing
             # schema needs no migration and the next run can avoid this photo.
-            cover_url = f"{cover_url}?photo={photo_id}"
+            # The time param busts any cached gradient at the same R2 key.
+            cover_url = _cache_busted(f"{cover_url}?photo={photo_id}")
             break
         except Exception as exc:  # noqa: BLE001 - try the next photograph
             log.warning("cover_photo_failed", id=candidate["id"], error=str(exc))
 
     if not cover_url:
-        log.info(
-            "cover_using_abstract_fallback",
+        reason = (
+            "no_unused_text_free_stock_photo" if candidates else "no_stock_results"
+        )
+        log.warning(
+            "pixabay_fallback_triggered",
+            stage="abstract_cover",
             slug=tool_slug,
             candidates=len(candidates),
-            reason="no_unused_text_free_stock_photo" if candidates else "no_stock_results",
+            reason=reason,
         )
-        cover_url = _upload_to_r2(
-            _abstract_cover(), f"blog-covers/{tool_slug}.jpg", "image/jpeg"
+        cover_url = _cache_busted(
+            _upload_to_r2(
+                _abstract_cover(), f"blog-covers/{tool_slug}.jpg", "image/jpeg"
+            )
         )
 
     return VisualProduction(

@@ -169,3 +169,73 @@ def test_pexels_candidates_accept_a_landscape_photo(monkeypatch):
     assert va._pexels_candidates("topic", "text") == [
         {"id": "pexels-9", "url": "https://images.pexels.com/photos/9/photo.jpeg"}
     ]
+
+
+# --------------------------------------------------------------------------- #
+# Broad-query retry, reason logging and cache busting
+# --------------------------------------------------------------------------- #
+
+
+def _hit(photo_id: int) -> dict:
+    return {
+        "id": photo_id,
+        "imageWidth": 1600,
+        "imageHeight": 900,
+        "tags": "abstract technology background",
+        "largeImageURL": f"https://pixabay.com/photos/{photo_id}.jpg",
+    }
+
+
+def test_a_thin_specific_search_retries_with_the_broad_category_query(monkeypatch):
+    queries: list[str] = []
+
+    def fake_get(_url, params, **_kwargs):
+        query = str(params["q"])
+        queries.append(query)
+        hits = [_hit(1)] if "Word Counter" in query else [_hit(2), _hit(3), _hit(4)]
+        return FakeResponse({"hits": hits})
+
+    monkeypatch.setattr(va.settings, "pixabay_api_key", "test-key")
+    monkeypatch.setattr(va.httpx, "get", fake_get)
+
+    candidates = va._pixabay_candidates("Word Counter", "security")
+
+    assert len(queries) == 2
+    assert queries[1] == "cybersecurity encryption abstract"
+    assert len(candidates) == 4
+
+
+def test_fallback_warning_carries_the_exact_http_status(monkeypatch):
+    class RateLimited(FakeResponse):
+        status_code = 429
+
+    warnings: list[tuple[str, dict]] = []
+    monkeypatch.setattr(va.settings, "pixabay_api_key", "test-key")
+    monkeypatch.setattr(va.httpx, "get", lambda *a, **k: RateLimited({"hits": []}))
+    monkeypatch.setattr(
+        va.log, "warning", lambda event, **kwargs: warnings.append((event, kwargs))
+    )
+
+    va._pixabay_candidates("topic", "code")
+
+    assert any(
+        event == "pixabay_fallback_triggered" and "429" in str(kwargs.get("reason"))
+        for event, kwargs in warnings
+    )
+
+
+def test_cache_buster_appends_the_time_param_once():
+    plain = va._cache_busted("https://cdn/r2.dev/blog-covers/a.jpg")
+    with_photo = va._cache_busted(
+        "https://cdn/r2.dev/blog-covers/a.jpg?photo=pixabay-1"
+    )
+
+    assert re.search(r"\?v=\d+$", plain)
+    assert re.search(r"\?photo=pixabay-1&v=\d+$", with_photo)
+
+
+def test_pixabay_key_falls_back_to_the_process_environment(monkeypatch):
+    from app.config import Settings
+
+    monkeypatch.setenv("PIXABAY_API_KEY", "from-process-env")
+    assert Settings().pixabay_api_key == "from-process-env"
