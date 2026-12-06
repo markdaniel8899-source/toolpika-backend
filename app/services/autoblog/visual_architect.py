@@ -41,8 +41,9 @@ SLATE = "#475569"
 
 SVG_WIDTH = 800
 SVG_HEIGHT = 280
-LABEL_X = 210
-BAR_MAX = 520
+LABEL_X = 230
+BAR_MAX = 410
+RIGHT_RESERVE = 110
 
 COVER_QUERIES: dict[str, str] = {
     "security": "cybersecurity encryption technology",
@@ -74,6 +75,14 @@ class VisualProduction:
 def _svg_text(value: str) -> str:
     """Escape article-derived text before embedding it in SVG markup."""
     return html.escape(value or "")
+
+
+def _fit(value: str, limit: int) -> str:
+    """Trim article-derived text to ``limit`` characters with a clean ellipsis."""
+    text = " ".join(str(value or "").split())
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
 
 
 def _svg_wrapper(title: str, desc: str, inner: str) -> str:
@@ -132,11 +141,18 @@ def _numeric_value(value: str) -> float:
 
 
 def _data_chart_svg(tool_title: str, pairs: list[tuple[str, str]]) -> str:
-    """Horizontal comparison chart with generous label margin (x=210)."""
+    """Horizontal comparison chart with a wide label column and a safe right margin.
+
+    Bars start at ``LABEL_X`` (230) and never grow past ``BAR_MAX`` (410), so
+    they end at 640. The value label sits 10px after the bar and is capped to
+    fit inside the 110px reserved by ``RIGHT_RESERVE`` - it can never run off
+    the 800px viewBox edge.
+    """
     rows: list[str] = []
+    title = _fit(f"{tool_title}: Figures From This Guide", 72)
     rows.append(
-        f'<text x="8" y="24" font-size="16" font-weight="700">{_svg_text(tool_title)}: '
-        "Figures From This Guide</text>"
+        f'<text x="8" y="24" font-size="16" font-weight="700">'
+        f"{_svg_text(title)}</text>"
     )
     rows.append(
         f'<line x1="{LABEL_X}" y1="38" x2="{LABEL_X}" y2="252" '
@@ -146,17 +162,20 @@ def _data_chart_svg(tool_title: str, pairs: list[tuple[str, str]]) -> str:
     largest = max((_numeric_value(value) for _, value in pairs), default=1.0) or 1.0
     for index, (label, value) in enumerate(pairs):
         y = 58 + index * 42
-        width = max(4, int(BAR_MAX * _numeric_value(value) / largest))
+        width = min(BAR_MAX, max(4, int(BAR_MAX * _numeric_value(value) / largest)))
         rows.append(
-            f'<text x="8" y="{y + 14}" font-size="13">{_svg_text(label)}</text>'
+            f'<text x="8" y="{y + 14}" font-size="13">'
+            f"{_svg_text(_fit(label, 26))}</text>"
         )
         rows.append(
             f'<rect x="{LABEL_X}" y="{y}" width="{width}" height="20" rx="5" '
             f'fill="{INDIGO}" opacity="0.9"/>'
         )
+        # 12px text is ~6px per character, so 17 characters stay inside the
+        # 110px right-hand reserve (650 -> 760, comfortably before 800).
         rows.append(
             f'<text x="{LABEL_X + width + 10}" y="{y + 14}" font-size="12" '
-            f'font-weight="600">{_svg_text(value)}</text>'
+            f'font-weight="600">{_svg_text(_fit(value, 17))}</text>'
         )
 
     rows.append(
@@ -223,9 +242,11 @@ def _architecture_svg(
     colors = [INDIGO, CYAN, SLATE]
     parts: list[str] = []
 
+    # A long tool name used to push this heading past the 800px viewBox edge.
+    header = _fit(f"How {tool_title} works in the browser", 42)
     parts.append(
         f'<text x="30" y="26" font-size="16" font-weight="700">'
-        f"How {_svg_text(tool_title)} works in the browser</text>"
+        f"{_svg_text(header)}</text>"
     )
     parts.append(
         '<defs><marker id="tp-arrow" viewBox="0 0 10 10" refX="8" refY="5" '
@@ -238,11 +259,14 @@ def _architecture_svg(
             f'<rect x="{x}" y="92" width="220" height="120" rx="12" '
             f'fill="#F8FAFC" stroke="{color}" stroke-width="2"/>'
         )
+        # The badge sits at the horizontal centre of the 220px card, so it
+        # reads as a step marker rather than a stray decoration on the left.
+        badge_x = x + 110
         parts.append(
-            f'<circle cx="{x + 28}" cy="120" r="13" fill="{color}"/>'
+            f'<circle cx="{badge_x}" cy="120" r="13" fill="{color}"/>'
         )
         parts.append(
-            f'<text x="{x + 28}" y="125" font-size="13" font-weight="700" '
+            f'<text x="{badge_x}" y="125" font-size="13" font-weight="700" '
             f'text-anchor="middle" fill="#FFFFFF">{index + 1}</text>'
         )
         for line_index, line in enumerate(_wrap_step(steps[index])):
@@ -357,11 +381,32 @@ def _pixabay_candidates(topic: str, category: str) -> list[dict[str, str]]:
     response.raise_for_status()
     candidates: list[dict[str, str]] = []
     for hit in response.json().get("hits", []):
-        if int(hit.get("width") or 0) < 1200 or int(hit.get("height") or 0) < 630:
+        # Pixabay reports the original dimensions as imageWidth/imageHeight
+        # (and the web version as webformatWidth/webformatHeight). The old
+        # width/height lookup always yielded zero, so every photo was rejected
+        # and the cover silently fell back to the abstract gradient.
+        width = int(
+            hit.get("imageWidth")
+            or hit.get("webformatWidth")
+            or hit.get("width")
+            or 0
+        )
+        height = int(
+            hit.get("imageHeight")
+            or hit.get("webformatHeight")
+            or hit.get("height")
+            or 0
+        )
+        if width < 1200 or height < 630:
             continue
         if not _looks_text_free(str(hit.get("tags") or "")):
             continue
-        url = hit.get("largeImageURL") or hit.get("imageURL") or ""
+        url = (
+            hit.get("largeImageURL")
+            or hit.get("imageURL")
+            or hit.get("webformatURL")
+            or ""
+        )
         if url:
             candidates.append({"id": f"pixabay-{hit.get('id')}", "url": url})
     return candidates
@@ -500,7 +545,12 @@ def run_visual_architect(
             log.warning("cover_photo_failed", id=candidate["id"], error=str(exc))
 
     if not cover_url:
-        log.info("cover_using_abstract_fallback", slug=tool_slug)
+        log.info(
+            "cover_using_abstract_fallback",
+            slug=tool_slug,
+            candidates=len(candidates),
+            reason="no_unused_text_free_stock_photo" if candidates else "no_stock_results",
+        )
         cover_url = _upload_to_r2(
             _abstract_cover(), f"blog-covers/{tool_slug}.jpg", "image/jpeg"
         )
