@@ -18,6 +18,17 @@ from app.config import settings
 log = structlog.get_logger(__name__)
 
 # Reuse the writer's LLM failover for repair.
+from .source_filter import (  # noqa: E402
+    disallowed_sources,
+    filter_sources,
+    is_allowed_source,
+    strip_disallowed_links,
+)
+from .text_cleanup import (  # noqa: E402
+    clean_text_fields,
+    has_latex_leak as has_plain_latex_leak,
+    strip_latex_to_plain,
+)
 from .writer import _write_with_failover, _extract_json_from_response  # noqa: E402
 
 
@@ -66,6 +77,18 @@ def _strip_raw_latex(value: str) -> tuple[str, int]:
 
 
 SVG_FIGURE_RE = re.compile(r'<figure class="tp-svg-figure".*?</figure>', re.S | re.I)
+
+# Known hallucinated / placeholder metric patterns that must never appear
+# in a generated chart or article.
+HALLUCINATED_METRIC_RE = re.compile(
+    r"\b(Entropy bits|Checked set|Processing Location|100% Client-Side|"
+    r"128 bits|64 bits)\b",
+    re.IGNORECASE,
+)
+
+# Any stray dollar sign that is not part of a number (e.g. "$5") or the
+# internal /tools/ route indicates a raw LaTeX leak.
+LATEX_LEAK_RE = re.compile(r"\$(?!\d)")
 
 
 def _preserve_figures(original: str, repaired: str) -> str:
@@ -137,6 +160,59 @@ def _has_duplicate_anchor_text(html: str) -> bool:
     return False
 
 
+def _has_latex_leak(html: str) -> bool:
+    """Return True if raw LaTeX dollar wrappers remain in the HTML."""
+    return bool(LATEX_LEAK_RE.search(html or ""))
+
+
+def _clean_article_fields(article: Any) -> int:
+    """Strip raw LaTeX from every stored field before scoring or publishing.
+
+    FAQ questions/answers and meta fields are rendered directly by the
+    frontend and JSON-LD, so dollar wrappers there leak just as visibly as in
+    the article body.
+    """
+    payload: dict[str, object] = {
+        "title": getattr(article, "title", ""),
+        "seo_title": getattr(article, "seo_title", ""),
+        "seo_description": getattr(article, "seo_description", ""),
+        "quick_answer": getattr(article, "quick_answer", ""),
+        "faq_json": getattr(article, "faq_json", []),
+        "sources_json": getattr(article, "sources_json", []),
+    }
+    cleaned, total = clean_text_fields(payload)
+    article.title = cleaned["title"]
+    article.seo_title = cleaned["seo_title"]
+    article.seo_description = cleaned["seo_description"]
+    article.quick_answer = cleaned["quick_answer"]
+    article.faq_json = cleaned["faq_json"]
+    article.sources_json = cleaned["sources_json"]
+    return total
+
+
+def _has_latex_leak_anywhere(article: Any) -> bool:
+    """Check every rendered field, not only content_html, for dollar math."""
+    for value in (
+        getattr(article, "title", ""),
+        getattr(article, "seo_title", ""),
+        getattr(article, "seo_description", ""),
+        getattr(article, "quick_answer", ""),
+    ):
+        if has_plain_latex_leak(str(value or "")):
+            return True
+    for faq in getattr(article, "faq_json", []) or []:
+        if isinstance(faq, dict):
+            for key in ("question", "answer"):
+                if has_plain_latex_leak(str(faq.get(key, "") or "")):
+                    return True
+    return False
+
+
+def _has_hallucinated_chart_metrics(html: str) -> bool:
+    """Return True if known fake/placeholder metric strings appear."""
+    return bool(HALLUCINATED_METRIC_RE.search(html or ""))
+
+
 def run_quality_gate(
     article: Any,
     tool_slug: str,
@@ -145,12 +221,43 @@ def run_quality_gate(
     failures: list[str] = []
     warnings: list[str] = []
 
-    # Raw LaTeX dollars are never rendered by the frontend. Clean them before
-    # scoring so the stored article never leaks "$E = L \times ...$" to readers.
+    # Raw LaTeX dollars are never rendered by the frontend. Clean the body and
+    # every other rendered field before scoring so nothing leaks to readers or
+    # to the FAQ/Article JSON-LD.
     cleaned_html, latex_count = _strip_raw_latex(article.content_html)
     if latex_count:
         article.content_html = cleaned_html
         warnings.append(f"Removed {latex_count} unrendered LaTeX dollar block(s)")
+    field_count = _clean_article_fields(article)
+    if field_count:
+        warnings.append(f"Removed {field_count} LaTeX wrapper(s) from title/meta/FAQ fields")
+
+    # Post-generation validation: strip any outbound link that is not from a
+    # technical-documentation/standards domain or an internal /tools/ link.
+    original_links = len(re.findall(r'<a\s+[^>]*href=["\']http', article.content_html or "", re.I))
+    article.content_html = strip_disallowed_links(article.content_html)
+    remaining_links = len(re.findall(r'<a\s+[^>]*href=["\']http', article.content_html or "", re.I))
+    if original_links != remaining_links:
+        warnings.append(f"Stripped {original_links - remaining_links} disallowed outbound link(s)")
+
+    # Post-generation validation: no competing utility/SEO source may be
+    # published in the "Verified sources" section.
+    blocked_urls = disallowed_sources(list(article.sources_json or []))
+    if blocked_urls:
+        article.sources_json = filter_sources(list(article.sources_json or []))
+        warnings.append(f"Removed {len(blocked_urls)} disallowed source(s)")
+
+    # H14: No raw LaTeX leaks in body, title, meta, quick answer or FAQs.
+    if _has_latex_leak(article.content_html) or _has_latex_leak_anywhere(article):
+        failures.append("H14: raw LaTeX dollar wrappers remain in rendered fields")
+
+    # H16: No competitor/utility/SEO sources in the verified sources list.
+    if disallowed_sources(list(article.sources_json or [])):
+        failures.append("H16: disallowed source URLs remain in sources_json")
+
+    # H15: No hallucinated chart / placeholder metrics.
+    if _has_hallucinated_chart_metrics(article.content_html):
+        failures.append("H15: hallucinated or placeholder metric detected")
 
     # H01: Word count 900-1500.
     wc = _word_count(article.content_html)
@@ -240,9 +347,15 @@ def run_quality_gate(
         "quality": [
             not _has_duplicate_consecutive_words(article.content_html),
             not _has_duplicate_anchor_text(article.content_html),
+            not _has_latex_leak(article.content_html),
+            not _has_latex_leak_anywhere(article),
+            not _has_hallucinated_chart_metrics(article.content_html),
         ],
         "content": [faq_ok],
-        "research": [sources_ok],
+        "research": [
+            sources_ok,
+            not disallowed_sources(list(article.sources_json or [])),
+        ],
         "format": [svg_ok, table_ok],
     }
 
@@ -316,7 +429,9 @@ Return STRICT JSON with the same schema (title, slug, seo_title, seo_description
 Fix only what is broken. Preserve everything else.
 Keep content_html at 1050-1400 words across 5-6 h2 sections, one table, one contextual tool link.
 seo_title must be 50-60 chars and seo_description 135-155 chars in natural English.
-Never use a generic "Guide"-only title."""
+Never use a generic "Guide"-only title.
+NEVER use raw LaTeX $...$ or $$...$$ anywhere, including FAQ answers: write 4032 x 3024, EXIF/TIFF and 37°46'29.8" N in plain Unicode text.
+Never cite a competing online tool, converter, remover or SEO farm. sources_json URLs must be developer.mozilla.org, w3.org, ietf.org, iso.org, nist.gov, web.dev, loc.gov, exif.org, github.com or internal /en/tools/ links."""
 
     system_prompt = """You are an expert editor fixing quality gate failures.
 Return STRICT JSON only. Fix the exact failures listed. Preserve all passing content.
@@ -327,7 +442,10 @@ Never use a generic Guide-only title."""
 
     try:
         response_text, provider, model = _write_with_failover(system_prompt, repair_prompt)
-        data = _extract_json_from_response(response_text)
+        data, _ = clean_text_fields(_extract_json_from_response(response_text))
+        repaired_html, _ = _strip_raw_latex(
+            strip_disallowed_links(str(data.get("content_html", article.content_html)))
+        )
 
         repaired = type(article)(
             title=data.get("title", article.title),
@@ -335,11 +453,9 @@ Never use a generic Guide-only title."""
             seo_title=data.get("seo_title", article.seo_title),
             seo_description=data.get("seo_description", article.seo_description),
             quick_answer=data.get("quick_answer", article.quick_answer),
-            content_html=_preserve_figures(
-                article.content_html, data.get("content_html", article.content_html)
-            ),
+            content_html=_preserve_figures(article.content_html, repaired_html),
             faq_json=data.get("faq_json", article.faq_json),
-            sources_json=data.get("sources_json", article.sources_json),
+            sources_json=filter_sources(data.get("sources_json", article.sources_json)),
             category=getattr(article, "category", ""),
             cover_image_url=getattr(article, "cover_image_url", ""),
             cover_photo_id=getattr(article, "cover_photo_id", ""),

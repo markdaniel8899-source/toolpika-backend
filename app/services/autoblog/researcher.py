@@ -21,6 +21,7 @@ import httpx
 import structlog
 
 from app.config import settings
+from .source_filter import filter_sources, is_allowed_source
 
 log = structlog.get_logger(__name__)
 
@@ -376,6 +377,10 @@ async def run_researcher(tool_slug: str, tool_title: str, category: str) -> Rese
             seen_urls.add(url)
             unique_sources.append(source)
 
+    # Keep only allowlisted technical-docs / standards domains so the writer
+    # is never given competitor or utility URLs to cite.
+    allowed_sources = filter_sources(unique_sources)
+
     # Flatten autocomplete suggestions.
     all_autocomplete: list[str] = []
     for suggestions in autocomplete_results:
@@ -393,7 +398,7 @@ async def run_researcher(tool_slug: str, tool_title: str, category: str) -> Rese
         category=category,
         keywords=keywords,
         facts=facts,
-        sources=unique_sources[:12],
+        sources=allowed_sources[:12],
         queries=queries,
     )
 

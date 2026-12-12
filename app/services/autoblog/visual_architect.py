@@ -42,9 +42,6 @@ SLATE = "#475569"
 
 SVG_WIDTH = 800
 SVG_HEIGHT = 280
-LABEL_X = 230
-BAR_MAX = 410
-RIGHT_RESERVE = 110
 
 COVER_QUERIES: dict[str, str] = {
     "security": "cybersecurity encryption technology",
@@ -102,11 +99,11 @@ def _fit(value: str, limit: int) -> str:
     return text[: limit - 1].rstrip() + "…"
 
 
-def _svg_wrapper(title: str, desc: str, inner: str) -> str:
+def _svg_wrapper(title: str, desc: str, inner: str, width: int = SVG_WIDTH, height: int = SVG_HEIGHT) -> str:
     """Wrap SVG content in a responsive, clip-safe figure container."""
     return (
         '<figure class="tp-svg-figure">'
-        f'<svg viewBox="0 0 {SVG_WIDTH} {SVG_HEIGHT}" role="img" '
+        f'<svg viewBox="0 0 {width} {height}" role="img" '
         f'aria-label="{_svg_text(title)}" '
         'xmlns="http://www.w3.org/2000/svg" '
         'style="max-width:100%;height:auto;display:block;margin:0 auto;">'
@@ -123,8 +120,33 @@ def _cell_text(cell: str) -> str:
     return re.sub(r"<[^>]+>", "", cell).strip()
 
 
+# A genuine benchmark is a number with a concrete, comparable unit. Strings
+# such as "100% Client-Side", "128 bits" or "Processing Location" are not
+# benchmarks and must never reach a chart.
+_NUMERIC_BENCHMARK_RE = re.compile(
+    r"^\s*\d+(?:[.,]\d+)?\s*(?:KB|MB|GB|ms|s|sec|seconds?|mins?|minutes?|"
+    r"x|pt|px|%|ratio)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_genuine_benchmark(value: str) -> bool:
+    """Only real, unit-bearing figures from the article may drive a chart."""
+    value = (value or "").strip()
+    if not value or not _NUMERIC_BENCHMARK_RE.match(value):
+        return False
+    if re.search(r"client-side|processing location|entropy|checked set", value, re.I):
+        return False
+    return True
+
+
 def _extract_numeric_pairs(content_html: str) -> list[tuple[str, str]]:
-    """Read exact metric pairs from the article's real HTML table."""
+    """Read genuine, unit-bearing metrics from the article's own table.
+
+    Labels and values are kept intact (no ``[:18]`` truncation) so a chart can
+    wrap them with ``<tspan>`` instead of clipping them.  Fewer than three
+    benchmarks means no chart at all, never placeholder metrics.
+    """
     pairs: list[tuple[str, str]] = []
     for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", content_html, re.I | re.S):
         cells = [
@@ -133,8 +155,8 @@ def _extract_numeric_pairs(content_html: str) -> list[tuple[str, str]]:
         ]
         if len(cells) < 2:
             continue
-        label, value = cells[0][:18], cells[1][:14]
-        if re.search(r"\d", value):
+        label, value = cells[0].strip(), cells[1].strip()
+        if _is_genuine_benchmark(value):
             pairs.append((label, value))
             if len(pairs) >= 5:
                 break
@@ -142,13 +164,20 @@ def _extract_numeric_pairs(content_html: str) -> list[tuple[str, str]]:
     if not pairs:
         text = html.unescape(re.sub(r"<[^>]+>", " ", content_html))
         found = re.findall(
-            r"([A-Za-z][A-Za-z /-]{2,26}):\s*([^.,;\n]{1,12}\d[^.,;\n]{0,8})",
+            r"([A-Za-z][A-Za-z /-]{2,40}):\s*([^.,;\n]{1,24}\d[^.,;\n]{0,12})",
             text,
         )
-        pairs = [(name.strip()[:18], val.strip()[:14]) for name, val in found[:5]]
+        pairs = [
+            (name.strip(), value.strip())
+            for name, value in found
+            if _is_genuine_benchmark(value)
+        ][:5]
 
-    if not pairs:
-        pairs = [("Entropy bits", "128 bits"), ("Checked set", "64 bits")]
+    # Never fabricate benchmark pairs.  If the article does not contain at
+    # least 3 genuine numeric benchmarks, return an empty list so the caller
+    # can omit the chart entirely instead of rendering placeholder metrics.
+    if len(pairs) < 3:
+        return []
     return pairs[:5]
 
 
@@ -158,62 +187,107 @@ def _numeric_value(value: str) -> float:
 
 
 def _data_chart_svg(tool_title: str, pairs: list[tuple[str, str]]) -> str:
-    """Horizontal comparison chart with a wide label column and a safe right margin.
+    """Horizontal comparison chart with safe text wrapping and dynamic width.
 
-    Bars start at ``LABEL_X`` (230) and never grow past ``BAR_MAX`` (410), so
-    they end at 640. The value label sits 10px after the bar and is capped to
-    fit inside the 110px reserved by ``RIGHT_RESERVE`` - it can never run off
-    the 800px viewBox edge.
+    Only called when the article contains at least 3 genuine numeric
+    benchmarks (see ``run_visual_architect``).  Titles and labels use
+    ``<tspan>`` wrapping so nothing is ever cut off, and the viewBox plus
+    right reserve expand dynamically with the longest label/value.
     """
+    if not pairs or len(pairs) < 3:
+        return ""
+    # Defense in depth: never render chart bars from placeholder metrics even
+    # if a caller bypasses ``_extract_numeric_pairs``.
+    if not all(_is_genuine_benchmark(str(value)) for _, value in pairs):
+        return ""
+
+    # ---- Measure text so the canvas never clips ---------------------------
+    # Long titles are wrapped onto a second tspan line instead of being
+    # truncated with an ellipsis ("...works in the br...").
+    title_lines = _wrap_label(f"{tool_title}: Figures From This Guide", 58)
+    title_width = max(len(line) for line in title_lines) * 8.5  # ~8.5px/char
+
+    max_label = max((len(label) for label, _ in pairs), default=0)
+    max_value = max((len(value) for _, value in pairs), default=0)
+    # 6.5px per char at font-size 13; 6px per char at font-size 12.
+    label_col_width = min(250, max(180, max_label * 6.5 + 24))
+    value_col_width = min(120, max(70, max_value * 6 + 16))
+    bar_start = label_col_width
+    bar_max = 300
+    right_reserve = value_col_width + 24
+
+    svg_width = int(max(700, title_width + 40, bar_start + bar_max + right_reserve + 30))
+    header_bottom = 26 + (len(title_lines) - 1) * 20
+    row_start = header_bottom + 26
+    svg_height = int(row_start + len(pairs) * 46 + 30)
+
+    header_tspans = "".join(
+        f'<tspan x="16" dy="{0 if i == 0 else 20}">{_svg_text(line)}</tspan>'
+        for i, line in enumerate(title_lines)
+    )
     rows: list[str] = []
-    title = _fit(f"{tool_title}: Figures From This Guide", 72)
     rows.append(
-        f'<text x="8" y="24" font-size="16" font-weight="700">'
-        f"{_svg_text(title)}</text>"
+        f'<text x="16" y="26" font-size="16" font-weight="700">'
+        f"{header_tspans}</text>"
     )
     rows.append(
-        f'<line x1="{LABEL_X}" y1="38" x2="{LABEL_X}" y2="252" '
+        f'<line x1="{bar_start}" y1="{header_bottom + 12}" '
+        f'x2="{bar_start}" y2="{row_start + (len(pairs) - 1) * 46 + 4}" '
         'stroke="#CBD5E1" stroke-width="1"/>'
     )
 
     largest = max((_numeric_value(value) for _, value in pairs), default=1.0) or 1.0
     for index, (label, value) in enumerate(pairs):
-        y = 58 + index * 42
-        width = min(BAR_MAX, max(4, int(BAR_MAX * _numeric_value(value) / largest)))
-        rows.append(
-            f'<text x="8" y="{y + 14}" font-size="13">'
-            f"{_svg_text(_fit(label, 26))}</text>"
+        y = row_start + index * 46
+        bar_y = y - 10
+        width = min(bar_max, max(4, int(bar_max * _numeric_value(value) / largest)))
+
+        # Wrapped label as <tspan> lines so long labels never overflow the
+        # label column or get cut off with an ellipsis.
+        wrapped = _wrap_label(label, int(label_col_width - 32) // 7)
+        label_tspans = "".join(
+            f'<tspan x="16" dy="{0 if i == 0 else 15}" '
+            f'font-size="{13 if i == 0 else 11}" '
+            f'fill="{"#0F172A" if i == 0 else "#64748B"}">'
+            f"{_svg_text(line)}</tspan>"
+            for i, line in enumerate(wrapped)
         )
         rows.append(
-            f'<rect x="{LABEL_X}" y="{y}" width="{width}" height="20" rx="5" '
+            f'<text x="16" y="{y}" font-weight="600">{label_tspans}</text>'
+        )
+
+        rows.append(
+            f'<rect x="{bar_start}" y="{bar_y}" width="{width}" height="20" rx="5" '
             f'fill="{INDIGO}" opacity="0.9"/>'
         )
-        # 12px text is ~6px per character, so 17 characters stay inside the
-        # 110px right-hand reserve (650 -> 760, comfortably before 800).
+        # Value label placed after the bar, clamped inside the viewBox.
+        value_x = min(bar_start + width + 10, svg_width - right_reserve)
         rows.append(
-            f'<text x="{LABEL_X + width + 10}" y="{y + 14}" font-size="12" '
-            f'font-weight="600">{_svg_text(_fit(value, 17))}</text>'
+            f'<text x="{value_x}" y="{y + 10}" font-size="12" font-weight="700">'
+            f"{_svg_text(_fit(value, max_value + 4))}</text>"
         )
 
     rows.append(
-        f'<text x="8" y="272" font-size="11" fill="{SLATE}">'
+        f'<text x="16" y="{svg_height - 10}" font-size="11" fill="{SLATE}">'
         "Exact figures taken from this guide's comparison table.</text>"
     )
     return _svg_wrapper(
         f"{tool_title}: what the numbers say",
         "Horizontal bar chart of the exact figures published in this guide.",
         "".join(rows),
+        width=svg_width,
+        height=svg_height,
     )
 
 
-def _wrap_step(value: str, limit: int = 18) -> list[str]:
-    """Wrap a step label into at most two short lines so it never clips."""
-    words = " ".join(str(value or "").split()).split()
+def _wrap_label(label: str, chars_per_line: int) -> list[str]:
+    """Wrap a label into at most two lines using word boundaries."""
+    words = str(label).split()
     lines: list[str] = []
     current = ""
     for word in words:
         candidate = f"{current} {word}".strip()
-        if len(candidate) <= limit or not current:
+        if len(candidate) <= chars_per_line or not current:
             current = candidate
         else:
             lines.append(current)
@@ -223,47 +297,216 @@ def _wrap_step(value: str, limit: int = 18) -> list[str]:
     if current and len(lines) < 2:
         lines.append(current)
     if not lines:
-        lines = ["Step"]
-    if len(" ".join(words)) > sum(len(line) for line in lines):
-        lines[-1] = lines[-1][: limit - 1].rstrip() + "…"
-    return [line[:limit] for line in lines[:2]]
+        lines = [label[:chars_per_line]]
+    return lines[:2]
 
 
-def _steps_for_tool(category: str, inputs: list[str]) -> list[str]:
-    """Three concrete processing steps for the article's tool category."""
-    intake = "Paste text"
-    first = str(inputs[0]).lower() if inputs else "text"
+def _steps_for_tool(tool_slug: str, category: str, inputs: list[str]) -> list[str]:
+    """Tool-specific processing steps instead of a generic 3-step template.
+
+    Each step names the actual technical operation (parsing markers,
+    stripping segments, reconstructing binary, etc.) so consecutive tool
+    posts never share the same diagram skeleton.
+    """
+    slug = (tool_slug or "").lower()
+    first = str(inputs[0]).lower() if inputs else ""
+
+    # --- Document / PDF pipelines ----------------------------------------
+    # These are named before the image branch so "pdf-compressor" does not
+    # accidentally inherit the image compression template.
+    if category == "file" or "pdf" in slug:
+        if "merge" in slug:
+            return [
+                "Parse Each Source PDF",
+                "Append Pages in Chosen Order",
+                "Write merged.pdf Locally",
+            ]
+        if "split" in slug:
+            return [
+                "Select Page Ranges",
+                "Copy Pages into New PDFs",
+                "Bundle Outputs as ZIP",
+            ]
+        if "compress" in slug:
+            return [
+                "Rasterise Pages at Target DPI",
+                "Re-encode as JPEG Streams",
+                "Rebuild Compressed PDF",
+            ]
+        if "watermark" in slug:
+            return [
+                "Load PDF Page Geometry",
+                "Composite Text Watermark",
+                "Save Watermarked PDF",
+            ]
+        if "number" in slug:
+            return [
+                "Read Page Count and Size",
+                "Draw Page Numbers per Page",
+                "Save Numbered PDF",
+            ]
+        if "rotate" in slug or "organize" in slug or "delete" in slug:
+            return [
+                "Map Page Order and Angles",
+                "Apply Rotation or Removal",
+                "Rebuild Organized PDF",
+            ]
+        if "protect" in slug or "password" in slug or "unlock" in slug:
+            return [
+                "Initialise PDF Security Handler",
+                "Apply AES-256 Permissions",
+                "Write Protected PDF",
+            ]
+        if "metadata" in slug:
+            return [
+                "Read Info Dictionary and XMP",
+                "Edit or Strip Metadata Fields",
+                "Save Clean PDF",
+            ]
+        if "extract" in slug or "text" in slug:
+            return [
+                "Parse PDF Text Operators",
+                "Collect Text per Page",
+                "Export Plain Text File",
+            ]
+        if "to-jpg" in slug or "to-png" in slug:
+            return [
+                "Render Page to Canvas",
+                "Encode Raster Image",
+                "Download Image Set",
+            ]
+        if "jpg-to-pdf" in slug or "images-to-pdf" in slug:
+            return [
+                "Decode Each Source Image",
+                "Fit Image onto PDF Page",
+                "Write images.pdf",
+            ]
+        return [
+            "Parse PDF Page Tree",
+            "Apply Document Transform",
+            "Write Result PDF",
+        ]
+
+    # --- Image-specific pipelines -----------------------------------------
+    if category == "image" or "image" in slug or "exif" in slug or "compress" in slug:
+        if "exif" in slug or "metadata" in slug:
+            return [
+                "Parse JPEG Markers",
+                "Strip APP1 Segment",
+                "Rebuild Binary Stream",
+            ]
+        if "compress" in slug:
+            return [
+                "Decode Source Pixels",
+                "Quantize DCT Coefficients",
+                "Re-encode at Target Quality",
+            ]
+        return [
+            "Load Image into Canvas",
+            "Apply Pixel Transform",
+            "Encode and Download",
+        ]
+
+    # --- Security / crypto pipelines --------------------------------------
+    if category == "security" or "password" in slug or "hash" in slug:
+        if "password" in slug:
+            return [
+                "Gather Entropy from Crypto.getRandomValues",
+                "Select Characters from Charset",
+                "Copy Secret to Clipboard",
+            ]
+        return [
+            "Feed Input to Web Crypto API",
+            "Compute Digest in Browser",
+            "Display Hex Output",
+        ]
+
+    # --- Converter pipelines ----------------------------------------------
+    if category == "converter" or "convert" in slug or "unit" in slug:
+        return [
+            "Parse Source Value and Unit",
+            "Apply Conversion Factor",
+            "Round and Format Result",
+        ]
+
+    # --- Calculator pipelines ---------------------------------------------
+    if category == "calculator":
+        return [
+            "Parse Expression Tokens",
+            "Evaluate with Shunting-Yard",
+            "Render Numeric Result",
+        ]
+
+    # --- Code pipelines ---------------------------------------------------
+    if category == "code" or "json" in slug or "formatter" in slug:
+        return [
+            "Tokenise Input Text",
+            "Build Syntax Tree",
+            "Emit Pretty-Printed Output",
+        ]
+
+    # --- Text pipelines ---------------------------------------------------
+    if category == "text" or "word" in slug or "case" in slug:
+        return [
+            "Read Input into Memory",
+            "Apply Regex Transformation",
+            "Write Result to Clipboard",
+        ]
+
+    # --- File pipelines ---------------------------------------------------
+    if category == "file":
+        return [
+            "Read File via FileReader API",
+            "Process Chunks in Browser",
+            "Trigger Download of Result",
+        ]
+
+    # --- Fallback: generic but still specific to inputs ------------------
     if "file" in first:
-        intake = "Pick a file"
-    elif "url" in first:
-        intake = "Paste a URL"
-
-    steps: dict[str, list[str]] = {
-        "security": [intake, "Web Crypto API", "Copy result"],
-        "image": [intake, "Canvas pixels", "Download image"],
-        "converter": [intake, "Parse & convert", "Copy output"],
-        "calculator": [intake, "Calculate locally", "Copy result"],
-        "code": [intake, "Parse in browser", "Copy output"],
-        "file": [intake, "Read in browser", "Download result"],
-        "text": [intake, "Transform locally", "Copy output"],
-    }
-    return steps.get(category, [intake, "Process locally", "Copy output"])
+        return ["Select Local File", "Process in Browser Memory", "Save Output"]
+    if "url" in first:
+        return ["Fetch Remote Resource", "Transform Payload", "Return Result"]
+    return ["Accept Input", "Transform Locally", "Produce Output"]
 
 
 def _architecture_svg(
-    tool_title: str, category: str, inputs: list[str] | None = None
+    tool_title: str, tool_slug: str, category: str, inputs: list[str] | None = None
 ) -> str:
-    """Three-step workflow with 220px cards and short wrapped labels."""
-    steps = _steps_for_tool(category, list(inputs or []))
-    positions = [30, 290, 550]
+    """Workflow diagram with tool-specific nodes and safe text wrapping.
+
+    Skips the diagram entirely when the tool has no meaningful multi-step
+    pipeline (returns an empty string).
+    """
+    steps = _steps_for_tool(tool_slug or "", category, list(inputs or []))
+    if len(steps) < 2:
+        return ""
+
+    card_width = 220
+    card_height = 132
+    gap = 60
     colors = [INDIGO, CYAN, SLATE]
+    base_title = str(tool_title or "").strip()
+    heading_text = (
+        f"{base_title} in the browser"
+        if base_title.lower().startswith("how ")
+        else f"How {base_title} works in the browser"
+    )
+    header_lines = _wrap_label(heading_text, 42)
+    positions = [30 + index * (card_width + gap) for index in range(len(steps))]
+    svg_width = int(
+        max(800, positions[-1] + card_width + 40)
+    )
+    svg_height = int(92 + card_height + 70 + (len(header_lines) - 1) * 20)
     parts: list[str] = []
 
-    # A long tool name used to push this heading past the 800px viewBox edge.
-    header = _fit(f"How {tool_title} works in the browser", 42)
+    # Header is wrapped with <tspan>, never truncated to "How ... works in the br...".
+    header_tspans = "".join(
+        f'<tspan x="30" dy="{0 if i == 0 else 20}">{_svg_text(line)}</tspan>'
+        for i, line in enumerate(header_lines)
+    )
     parts.append(
         f'<text x="30" y="26" font-size="16" font-weight="700">'
-        f"{_svg_text(header)}</text>"
+        f"{header_tspans}</text>"
     )
     parts.append(
         '<defs><marker id="tp-arrow" viewBox="0 0 10 10" refX="8" refY="5" '
@@ -271,14 +514,14 @@ def _architecture_svg(
         '<path d="M 0 0 L 10 5 L 0 10 z" fill="#94A3B8"/></marker></defs>'
     )
 
-    for index, (x, color) in enumerate(zip(positions, colors)):
+    for index, x in enumerate(positions):
+        color = colors[index % len(colors)]
+        step_label = steps[index]
         parts.append(
-            f'<rect x="{x}" y="92" width="220" height="120" rx="12" '
-            f'fill="#F8FAFC" stroke="{color}" stroke-width="2"/>'
+            f'<rect x="{x}" y="92" width="{card_width}" height="{card_height}" '
+            f'rx="12" fill="#F8FAFC" stroke="{color}" stroke-width="2"/>'
         )
-        # The badge sits at the horizontal centre of the 220px card, so it
-        # reads as a step marker rather than a stray decoration on the left.
-        badge_x = x + 110
+        badge_x = x + card_width // 2
         parts.append(
             f'<circle cx="{badge_x}" cy="120" r="13" fill="{color}"/>'
         )
@@ -286,26 +529,33 @@ def _architecture_svg(
             f'<text x="{badge_x}" y="125" font-size="13" font-weight="700" '
             f'text-anchor="middle" fill="#FFFFFF">{index + 1}</text>'
         )
-        for line_index, line in enumerate(_wrap_step(steps[index])):
+        # Wrap step text as <tspan> lines so it never clips the card.
+        wrapped = _wrap_label(step_label, 26)
+        label_tspans = "".join(
+            f'<tspan x="{x + 16}" dy="{0 if i == 0 else 20}" font-size="13" '
+            f'font-weight="600">{_svg_text(line)}</tspan>'
+            for i, line in enumerate(wrapped)
+        )
+        parts.append(f'<text x="{x + 16}" y="166">{label_tspans}</text>')
+
+        if index < len(steps) - 1:
+            next_x = positions[index + 1]
             parts.append(
-                f'<text x="{x + 16}" y="{164 + line_index * 22}" font-size="13" '
-                f'font-weight="600">{_svg_text(line)}</text>'
-            )
-        if index < 2:
-            parts.append(
-                f'<line x1="{x + 224}" y1="152" x2="{positions[index + 1] - 10}" '
+                f'<line x1="{x + card_width + 4}" y1="152" x2="{next_x - 10}" '
                 'y2="152" stroke="#94A3B8" stroke-width="2" '
                 'marker-end="url(#tp-arrow)"/>'
             )
 
     parts.append(
-        '<text x="30" y="258" font-size="11" fill="#64748B">'
+        f'<text x="30" y="{svg_height - 16}" font-size="11" fill="#64748B">'
         "Everything runs locally - your input never leaves the device.</text>"
     )
     return _svg_wrapper(
         f"{tool_title} local workflow",
-        "Three-step workflow showing local input, processing and output.",
+        f"Tool-specific pipeline: {' -> '.join(steps)}.",
         "".join(parts),
+        width=svg_width,
+        height=svg_height,
     )
 
 
@@ -584,26 +834,29 @@ def run_visual_architect(
     topic: str | None = None,
     facts: list[Any] | None = None,
 ) -> VisualProduction:
-    """Build both SVG diagrams and a unique text-free R2 cover photo."""
-    pairs = _extract_numeric_pairs(content_html)
-    if not pairs and facts:
-        for fact in facts:
-            value = str(getattr(fact, "value", "") or "").strip()
-            if re.search(r"\d", value):
-                label = str(getattr(fact, "category", "Fact") or "Fact")[:18]
-                pairs.append((label, value[:14]))
-            if len(pairs) >= 5:
-                break
+    """Build SVG diagrams and a unique text-free R2 cover photo.
 
-    diagram_one = _data_chart_svg(tool_title, pairs)
-    diagram_two = _architecture_svg(tool_title, category, inputs)
-    svg_diagrams = [
-        {"type": "data_comparison", "svg": diagram_one},
-        {"type": "tool_architecture", "svg": diagram_two},
-    ]
-    content_with_svg = _inject_svg_after_headings(
-        content_html, [diagram_one, diagram_two]
-    )
+    The data chart is only emitted when the article contains at least 3
+    genuine numeric benchmarks; otherwise it is omitted entirely (no
+    placeholder or hallucinated metrics).  The workflow diagram is omitted
+    when the tool has no meaningful multi-step pipeline.
+    """
+    # Only the article's own worked example / comparison table may supply
+    # chart data.  Research facts are prose, not benchmark pairs, so they are
+    # deliberately never used to fabricate a chart.
+    pairs = _extract_numeric_pairs(content_html)
+
+    diagrams: list[dict[str, str]] = []
+    chart_svg = _data_chart_svg(tool_title, pairs)
+    if chart_svg:
+        diagrams.append({"type": "data_comparison", "svg": chart_svg})
+
+    arch_svg = _architecture_svg(tool_title, tool_slug, category, inputs)
+    if arch_svg:
+        diagrams.append({"type": "tool_architecture", "svg": arch_svg})
+
+    svg_list = [d["svg"] for d in diagrams]
+    content_with_svg = _inject_svg_after_headings(content_html, svg_list)
 
     cover_url = ""
     photo_id = ""
@@ -655,6 +908,6 @@ def run_visual_architect(
     return VisualProduction(
         content_html_with_svg=content_with_svg,
         cover_image_url=cover_url,
-        svg_diagrams=svg_diagrams,
+        svg_diagrams=diagrams,
         cover_photo_id=photo_id,
     )

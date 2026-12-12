@@ -7,6 +7,7 @@ anti-slop copywriting rules.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -17,6 +18,8 @@ import httpx
 import structlog
 
 from app.config import settings
+from .source_filter import filter_sources, is_allowed_source, strip_disallowed_links
+from .text_cleanup import clean_text_fields, strip_latex_to_plain
 
 log = structlog.get_logger(__name__)
 
@@ -229,16 +232,36 @@ SINGLE-PASS DEPTH (produce ALL of this on the first pass, no second writing pass
    <div class="worked-example"><h3>Worked Example: ...</h3>...steps and numbers...</div>
    Our frontend renders this div as a highlighted indigo callout card.
 5. Include 2-3 natural contextual internal links: one to the primary tool and 1-2 to related tools listed in the user prompt, each as <a href="/en/tools/slug">Tool Name</a>.
-6. Include 2-3 clickable external authority links inside the relevant paragraphs, for example <a href="https://developer.mozilla.org/..." target="_blank" rel="noopener noreferrer">MDN Web Docs</a>. Prefer official standards and docs: MDN, NIST, RFCs, W3C.
+6. Include 2-3 clickable external authority links inside the relevant paragraphs, for example <a href="https://developer.mozilla.org/..." target="_blank" rel="noopener noreferrer">MDN Web Docs</a>. Prefer official standards and docs: MDN, NIST, RFCs, W3C, exif.org, ietf.org, iso.org.
 7. faq_json: exactly 5 unique edge-case Q&As. Never copy body paragraphs into FAQs.
 8. Every FAQ answer must add new value not in the body.
+9. FAQ QUESTIONS AND ANSWERS: no raw LaTeX math either. Write "$4032\times3024$" as "4032 x 3024", "$EXIF/TIFF$" as "EXIF/TIFF", and coordinates as "37°46'29.8\" N" in plain Unicode. A stray "$" in any FAQ field is an automatic failure.
+
+SECTION ORDERING (rotate across articles - never the same skeleton twice):
+Use one of these four layout archetypes:
+A) Quick Answer -> How It Works -> Worked Example -> Comparison Table -> Troubleshooting -> FAQ
+B) Quick Answer -> Comparison Table -> Worked Example -> How It Works -> Troubleshooting -> FAQ
+C) Quick Answer -> Troubleshooting -> How It Works -> Worked Example -> Comparison Table -> FAQ
+D) Quick Answer -> Worked Example -> Troubleshooting -> Comparison Table -> How It Works -> FAQ
+FOR THIS ARTICLE use archetype {layout_archetype}. Place the <h2> sections in that exact order. Consecutive tools must not share the same skeleton; the assigned archetype changes deterministically per tool slug.
 
 META TITLE AND DESCRIPTION (natural, human, problem-focused):
 - seo_title: 50-60 characters, conversational English, states the outcome.
 - seo_description: 135-155 characters, direct and conversational, describes the real benefit.
-- Example title style: "Create Cryptographically Strong Passwords Locally Without Cloud Storage".
 - FORBIDDEN: "[Tool Name] Guide", "Complete Guide to ...", "Ultimate Guide ...", "The Ultimate Guide ...", "A Complete Guide to ...", or any title that is only the tool name plus the word Guide.
 - Never start a meta title or description with "Complete Guide" or "Ultimate Guide".
+
+TITLE DIVERSITY (NON-NEGOTIABLE):
+Never repeat the same headline formula across articles. Rotate through these 6 angles:
+1. Problem-focused: "Why Your [Tool] Output Keeps Leaving Metadata Behind (and How to Stop It)"
+2. Format-comparison: "JPEG vs PNG vs WEBP: Which Format Strips EXIF Data Most Reliably"
+3. Privacy/security deep-dive: "Client-Side Processing: Why Your Files Never Leave This Browser"
+4. Developer workflow: "Batch EXIF Removal in Your Build Pipeline Without Round-Tripping a Server"
+5. Performance benchmark: "EXIF Stripping at Scale: 4032 × 3024 Photos Processed in Under 200ms"
+6. How-to tutorial: "Strip EXIF from JPEG in Three Steps Straight From Your Browser"
+FOR THIS ARTICLE use angle {title_angle}. Keep seo_title 50-60 chars while staying within that angle.
+- FORBIDDEN in every title: do not staple "Locally", "in Your Browser", or "Without Uploading" onto every headline. Use them at most once every several articles, and never in two consecutive titles.
+- Keep titles natural, specific, and click-worthy - never generic.
 
 STRICT ANTI-SLOP RULES (NON-NEGOTIABLE):
 1. NEVER repeat the quick answer in the first <h2> or opening paragraph.
@@ -250,17 +273,44 @@ STRICT ANTI-SLOP RULES (NON-NEGOTIABLE):
 7. No "as an AI", "I tried", "in my experience", or fake personal claims.
 8. No clickbait, no invented statistics, no fake experts.
 9. Content must be specific to the tool - not generic filler.
-10. ABSOLUTELY NO RAW LATEX DOLLAR MATH. Never write $...$, $$...$$, or backslash commands such as \\times, \\log, \\approx, ^{11}. The frontend does not render LaTeX and dollar signs leak as literal characters. Use semantic HTML instead:
+10. ABSOLUTELY NO RAW LATEX DOLLAR MATH. Never write $...$, $$...$$, or backslash commands such as \\times, \\log, \\approx, ^{11}. The frontend does not render LaTeX and dollar signs leak as literal characters. Write everything in plain Unicode text:
+    - 4032 x 3024 (never $4032\\times3024$)
+    - EXIF/TIFF (never $EXIF/TIFF$)
+    - 37°46'29.8" N (never $(37^{\\circ}46'29.8" N)$)
     - <code>E = L × log₂(R)</code> for inline formulas
     - 10<sup>11</sup> for powers
     - &times; and &approx; for multiplication and approximation
-    - Plain words and numbers everywhere else. A stray "$" anywhere in the JSON is a failure.
+    - Plain words, numbers, and symbols everywhere else. A stray "$" anywhere in the JSON is an automatic failure.
+
+EXTERNAL SOURCE FILTERING:
+Only cite links from these allowed domains: developer.mozilla.org, w3.org, ietf.org, iso.org, nist.gov, web.dev, loc.gov, exif.org, github.com. Never link to competing online tools, free web utilities, converter sites, remover sites, or SEO content farms (domains containing words like remover, converter, online-tool, free-, sammappix, iloveimg, convertio, etc.). Every URL in sources_json must pass this filter or it will be stripped by the quality gate.
 
 HTML TAGS ALLOWED: h2, h3, p, ul, ol, li, strong, em, a, blockquote, div (class="worked-example" only), table, thead, tbody, tr, th, td, caption, code, pre, sup, sub.
 No h1, no img, no figure, no svg in the writer (visuals added by Node 4).
 All <th> must have scope="col" or scope="row".
 Tables wrapped in <div style="overflow-x-auto"> for responsive containers.
 """
+
+# Deterministic rotation: every tool slug gets a stable but different skeleton
+# and headline angle, so consecutive posts never share an identical DOM layout.
+LAYOUT_ARCHETYPES: tuple[str, ...] = ("A", "B", "C", "D")
+TITLE_ANGLES: tuple[str, ...] = (
+    "problem-focused",
+    "format-comparison",
+    "privacy-security deep-dive",
+    "developer workflow",
+    "performance benchmark",
+    "how-to tutorial",
+)
+
+
+def rotation_for_slug(slug: str) -> tuple[str, str]:
+    """Return ``(layout_archetype, title_angle)`` for a tool slug."""
+    digest = hashlib.sha256((slug or "tool").encode("utf-8")).hexdigest()
+    layout = LAYOUT_ARCHETYPES[int(digest[:2], 16) % len(LAYOUT_ARCHETYPES)]
+    angle = TITLE_ANGLES[int(digest[2:4], 16) % len(TITLE_ANGLES)]
+    return layout, angle
+
 
 USER_PROMPT_TEMPLATE = """Write an article about this Toolpika tool:
 
@@ -303,10 +353,19 @@ def generate_article(bundle: Any) -> ArticleDraft:
         f"- {f.value} ({f.source_title})" for f in bundle.facts[:10]
     ) or "- No verified facts found; write from tool description only."
 
+    # Only allowlisted technical-docs / standards domains reach the LLM so it
+    # cannot be prompted to cite competitor or utility sites.
+    allowed_sources = filter_sources(bundle.sources)
     sources_text = "\n".join(
         f"- {s.get('title', 'Unknown')} | {s.get('url', '')}"
-        for s in bundle.sources[:8]
-    ) or "- No sources available."
+        for s in allowed_sources[:8]
+    ) or "- No allowlisted sources available."
+
+    layout_archetype, title_angle = rotation_for_slug(bundle.tool_slug)
+    system_prompt = (
+        SYSTEM_PROMPT.replace("{layout_archetype}", layout_archetype)
+        .replace("{title_angle}", title_angle)
+    )
 
     user_prompt = USER_PROMPT_TEMPLATE.format(
         tool_title=bundle.tool_title,
@@ -326,18 +385,26 @@ def generate_article(bundle: Any) -> ArticleDraft:
         lsi_keywords=", ".join(bundle.keywords.lsi),
     )
 
-    response_text, provider, model = _write_with_failover(SYSTEM_PROMPT, user_prompt)
-    data = _extract_json_from_response(response_text)
+    response_text, provider, model = _write_with_failover(system_prompt, user_prompt)
+    data, _ = clean_text_fields(_extract_json_from_response(response_text))
 
-    # Extract fields with defaults.
-    title = data.get("title", bundle.tool_title)
-    slug = data.get("slug", bundle.tool_slug)
-    seo_title = data.get("seo_title", title[:60])
-    seo_description = data.get("seo_description", "")
-    quick_answer = data.get("quick_answer", "")
-    content_html = data.get("content_html", "")
-    faq_json = data.get("faq_json", [])
-    sources_json = data.get("sources_json", [])
+    # Extract fields with defaults. Every field has already passed the plain
+    # text LaTeX cleanup, including FAQ questions/answers and meta copy.
+    title = str(data.get("title", bundle.tool_title) or bundle.tool_title)
+    slug = str(data.get("slug", bundle.tool_slug) or bundle.tool_slug)
+    seo_title = str(data.get("seo_title", "") or title[:60])
+    seo_description = str(data.get("seo_description", "") or "")
+    quick_answer = str(data.get("quick_answer", "") or "")
+    content_html = str(data.get("content_html", "") or "")
+    faq_json = data.get("faq_json", []) or []
+    sources_json = data.get("sources_json", []) or []
+
+    # Strip any outbound links that fail the domain filter (defense in depth:
+    # the LLM may still slip a blocked domain through), plus stray dollars.
+    content_html, _ = strip_latex_to_plain(content_html)
+    content_html = strip_disallowed_links(content_html)
+    # Keep only allowlisted sources in the final payload.
+    sources_json = filter_sources(sources_json)
 
     # Validate anti-slop rules.
     draft = ArticleDraft(

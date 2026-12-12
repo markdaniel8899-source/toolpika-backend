@@ -11,7 +11,7 @@ from app.services.autoblog import visual_architect as va
 def _texts(svg: str) -> list[tuple[int, str]]:
     """All SVG text nodes as (x, unescaped content)."""
     return [
-        (int(x), html.unescape(content))
+        (int(float(x)), html.unescape(content))
         for x, content in re.findall(r'<text x="([\d.]+)"[^>]*>(.*?)</text>', svg)
     ]
 
@@ -34,70 +34,145 @@ def test_fit_trims_with_a_clean_ellipsis():
 
 def test_chart_labels_are_capped_and_bars_leave_room_for_values():
     pairs = [
-        ("A very long metric label that used to overflow", "100% Client-Side"),
-        ("Entropy bits", "128 bits"),
-        ("Another excessively long comparison label", "98% on device"),
+        ("Original file size (KB)", "2450 KB"),
+        ("Compressed file size (KB)", "830 KB"),
+        ("Compression ratio", "3.0x"),
+        ("Processing time (ms)", "145 ms"),
     ]
-    svg = va._data_chart_svg("Password Generator", pairs)
+    svg = va._data_chart_svg("Image Compressor", pairs)
 
-    rects = re.findall(r'<rect x="(\d+)" y="(\d+)" width="(\d+)"', svg)
+    assert svg, "chart should render when >= 3 genuine numeric pairs exist"
+    rects = re.findall(r'<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)"', svg)
     assert rects
-    assert all(int(x) == 230 for x, _, _ in rects)
-    assert all(int(width) <= 410 for _, _, width in rects)
+    # Bars all start at the same dynamic label column.
+    start_xs = [int(float(x)) for x, _, _ in rects]
+    assert len(set(start_xs)) == 1
+    assert all(int(float(width)) > 0 for _, _, width in rects)
 
     row_labels = [
         text
         for x, text in _texts(svg)
-        if x == 8 and re.search(r'font-size="13"', svg) and len(text) <= 26
+        if re.search(r'font-size="13"', svg) and len(text) <= 26
     ]
     assert row_labels
     assert all(len(label) <= 26 for label in row_labels)
 
 
 def test_chart_value_labels_never_run_off_the_viewbox():
-    pairs = [("Long label here", "100% Client-Side"), ("Short", "12 bits")]
-    svg = va._data_chart_svg("Tool", pairs)
+    pairs = [
+        ("Original size (KB)", "2450 KB"),
+        ("Compressed size (KB)", "830 KB"),
+        ("Processing time (ms)", "145 ms"),
+    ]
+    svg = va._data_chart_svg("Image Compressor", pairs)
+    assert svg
 
-    value_labels = [text for x, text in _texts(svg) if x > va.LABEL_X]
+    viewbox = re.search(r'viewBox="0 0 (\d+) (\d+)"', svg)
+    assert viewbox
+    width = int(viewbox.group(1))
+
+    value_labels = [text for x, text in _texts(svg) if int(x) > 200]
     assert value_labels
     for x, text in _texts(svg):
-        if x > va.LABEL_X:
-            # A 12px character is at most ~6.5px wide.
-            assert x + len(text) * 6.5 <= 800, (text, x)
+        if int(x) > 200:
+            assert int(x) + len(text) * 6.5 <= width, (text, x, width)
 
 
-def test_chart_header_is_truncated_too():
-    svg = va._data_chart_svg("An Extremely Long Tool Name That Would Otherwise Overflow", [])
-    header = next(text for x, text in _texts(svg) if x == 8 and "Figures" in text)
-    assert len(header) <= 72
-
-
-# --------------------------------------------------------------------------- #
-# SVG 2 - three-step workflow
-# --------------------------------------------------------------------------- #
-
-
-def test_workflow_header_is_capped_at_42_characters():
-    svg = va._architecture_svg(
-        "An Absurdly Long Tool Name That Used To Clip In The Diagram", "text"
+def test_chart_header_is_wrapped_not_truncated():
+    pairs = [
+        ("Original size (KB)", "2450 KB"),
+        ("Compressed size (KB)", "830 KB"),
+        ("Processing time (ms)", "145 ms"),
+    ]
+    svg = va._data_chart_svg(
+        "An Extremely Long Tool Name That Would Otherwise Overflow", pairs
     )
-    header = re.search(
-        r'<text x="30" y="26"[^>]*>(.*?)</text>', svg, re.S
-    ).group(1)
-    header = html.unescape(header)
-    assert header.startswith("How ")
-    assert len(header) <= 42
+    assert svg
+    tspans = re.findall(r"<tspan[^>]*>(.*?)</tspan>", svg)
+    header = " ".join(html.unescape(t) for t in tspans if "Figures" in t or "Overflow" in t)
+    assert "An Extremely Long Tool Name" in header
+    assert "…" not in header
+    assert all(len(t) <= 58 for t in tspans)
+
+
+def test_chart_omits_hallucinated_metrics():
+    """Fake label/value pairs must never produce a chart."""
+    pairs = [
+        ("Entropy bits", "128 bits"),
+        ("Checked set", "64 bits"),
+        ("Processing Location", "100% Client-Side"),
+    ]
+    assert va._extract_numeric_pairs(
+        "<table><tr><td>Entropy bits</td><td>128 bits</td></tr>"
+        "<tr><td>Checked set</td><td>64 bits</td></tr></table>"
+    ) == []
+    assert va._data_chart_svg("Password Generator", pairs) == ""
+
+
+def test_chart_omitted_when_fewer_than_three_pairs():
+    """No chart SVG is generated when the article lacks >= 3 benchmarks."""
+    svg = va._data_chart_svg("Tool", [("Only one", "42")])
+    assert svg == "", "chart must be omitted with fewer than 3 pairs"
+
+
+def test_chart_omitted_when_no_pairs():
+    svg = va._data_chart_svg("Tool", [])
+    assert svg == ""
+
+
+# --------------------------------------------------------------------------- #
+# SVG 2 - tool-specific workflow
+# --------------------------------------------------------------------------- #
+
+
+def test_workflow_header_is_wrapped_not_truncated():
+    svg = va._architecture_svg(
+        "An Absurdly Long Tool Name That Used To Clip In The Diagram",
+        "exif-remover",
+        "image",
+    )
+    assert svg, "workflow diagram should render for image category"
+    tspans = [html.unescape(t) for t in re.findall(r"<tspan[^>]*>(.*?)</tspan>", svg)]
+    header = " ".join(t for t in tspans if t.startswith("How ") or "Clip" in t)
+    assert "An Absurdly Long Tool Name" in header
+    assert "…" not in header
+    assert all(len(line) <= 42 for line in tspans)
+
+
+def test_workflow_nodes_are_tool_specific_not_generic():
+    """EXIF remover should show marker/segment steps, not 'Pick a file -> Canvas'."""
+    svg = va._architecture_svg("EXIF Metadata Remover", "exif-remover", "image")
+    assert svg
+    text_content = re.sub(r"<[^>]+>", " ", svg)
+    text_content = re.sub(r"\s+", " ", text_content)
+    # Should name actual EXIF pipeline steps.
+    assert "Parse JPEG Markers" in text_content or "Strip APP1 Segment" in text_content
+    # Should NOT contain the generic placeholder phrasing.
+    assert "Canvas pixels" not in text_content
+    assert "Download image" not in text_content
+
+
+def test_pdf_workflow_nodes_are_tool_specific():
+    """PDF tools must not inherit the image/file generic pipeline."""
+    svg = va._architecture_svg("Add Watermark to PDF", "pdf-watermark", "file")
+    assert svg
+    text_content = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", svg))
+    assert "Load PDF Page Geometry" in text_content
+    assert "Composite Text Watermark" in text_content
+    assert "Read File via FileReader API" not in text_content
 
 
 def test_workflow_badges_are_centred_in_their_cards():
-    svg = va._architecture_svg("Word Counter", "text")
-
+    svg = va._architecture_svg("Word Counter", "word-counter", "text")
+    assert svg
     circles = [int(x) for x in re.findall(r'<circle cx="(\d+)" cy="120" r="13"', svg)]
     badges = [
         int(x)
         for x, text in re.findall(r'<text x="(\d+)" y="125"[^>]*>(\d)</text>', svg)
     ]
-    assert circles == [140, 400, 660]
+    # Cards start at 30/310/590 with 220px width + 60px gap, so badges are
+    # centred at 140/420/700.
+    assert circles == [140, 420, 700]
     assert badges == circles
 
 
